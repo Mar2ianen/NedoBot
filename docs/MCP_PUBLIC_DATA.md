@@ -7,11 +7,20 @@
 - Scope сообщений задаёт одна строка `mcp_private.instance_scope` конкретной базы. Для этой копии manifest (`nedonews`) это `discussion_chat_id = -1001932061163`; одного совпадения `source_channel_id` недостаточно.
 - MCP принимает только структурированные read-only tools и только view из manifest: произвольного SQL, write-операций и доступа к `public.*` нет.
 - Новая колонка базовой таблицы не становится публичной автоматически: её нужно явно добавить в view, regenerated manifest и этот inventory отдельным review.
-- `db.read_text` читает полный reviewed text по частям по полному primary key. Он не расширяет набор разрешённых колонок/строк. `voice.list_transcripts` и `memory.list_notes` поддерживают query/limit/cursor; [контракт страниц и версий](MCP_LONG_TEXT.md).
+- `db.read_text` читает reviewed text или sanitised JSONB по частям по полному primary key; JSONB ограничен 1 MiB, чувствительные ключи редактируются. Он не расширяет набор разрешённых колонок/строк. `voice.list_transcripts` и `memory.list_notes` поддерживают query/limit/cursor; [контракт страниц и версий](MCP_LONG_TEXT.md).
+- `db.select` использует offset cursor, а не snapshot/keyset cursor. При неизменных данных и детерминированном `order_by` страницы последовательны; вставка перед уже прочитанной позицией может повторить строку, а правка между запросами видна в следующем чтении. Если нужна консистентная выгрузка, выполняйте её на неизменяемом снимке.
 - Поля с текстом, заметками, ASR-расшифровками, результатами `/ask` и unified антиспам-аудитом являются частью опубликованного contract. Потребитель обязан считать их данными публичного чата и не использовать для идентификации или профилирования вне назначения endpoint.
+- `notes.list_chat` и `notes.list_user` возвращают до 20 активных заметок на страницу и предоставляют `has_more`/`next_cursor`; продолжайте по курсору, чтобы получить весь разрешённый набор без молчаливого обрезания.
+- В `telegram_messages` типы вложений доступны как отдельные reviewed boolean-поля, включая `has_video_note` и `has_live_photo`; raw payload по-прежнему не входит в публичную view. `has_media` и typed-фильтры `chat.*` используют тот же allowlist file-bearing типов.
+- Все сообщения, возвращаемые `chat.*`, содержат вложенный объект `media` с безопасными boolean-флагами девяти типов файлов; file ID наружу не передаются.
+- Когда для сообщения есть RichMessage, `chat.*` results возвращают первую страницу его safe allowlisted block tree. `chat.get_message` принимает `rich_message_offset`/`rich_message_limit` для последующих страниц; list projections сообщают `has_more` и `next_offset`. Block payloads, URL targets и media file IDs остаются приватными.
+- Poll question/description и option text доступны как safe projection с custom-emoji entities и агрегированными голосами. Poll/option вложения доступны через bounded `chat.get_media`; quiz-ответы, объяснения и Telegram file IDs не входят в public views.
+- В `chat.*` поле `user_id` сохраняет фактического автора, а отдельное `via_bot_id` показывает Telegram-бота, через которого отправлено сообщение; это проверяется независимо для bot sender и human sender.
+- В проекциях сообщений `chat.*` `cleaned_text` голосового сообщения возвращается отдельно в `transcription` только для записи со `status = sent`. Поиск и подсчёт сообщений/слов учитывают расшифровку, не подменяя Telegram `text`. Превью каждого текстового поля ограничено 4 096 символами Unicode; многоточие обозначает усечение. Полную расшифровку можно получить через `voice.list_transcripts` и `db.read_text`. В списке видны явные статусы job; внутреннее поле `error` в public view всегда redacted, а job скрыт, если исходное сообщение удалено ботом, помечено как spam или потеряло публичного отправителя.
 - Raw Telegram JSON не опубликован. Полный список фактически опубликованных идентификаторов и полей находится в manifest; он важнее обобщающих описаний ниже.
-- `chat.get_media` отдельно отдаёт одно фото или небольшой документ публичного чата (до 5 MiB). Telegram `file_id`, нужный для скачивания, находится только во внутренней `mcp_private.telegram_media`, не входит в `mcp_public`, manifest или generic `db.*` tools. Ранее опубликованный `file_unique_id` профиля остаётся частью reviewed manifest.
-- Tool исключает удалённые и помеченные как спам сообщения; видео, аудио и другие виды вложений не выдаются.
+- Полный pinned inventory вариантов `MessageKind`, `MediaKind` и `UpdateKind` с классификацией public/private-only/unrouted записан в [MCP_TELEGRAM_CONTENT_INVENTORY.md](MCP_TELEGRAM_CONTENT_INVENTORY.md). Он отделяет сохранение raw payload от публичной representability.
+- `chat.get_media` отдаёт все поддерживаемые media-вложения сообщения или всего его альбома как MCP image/resource, без лимита на число вложений или суммарный размер альбома. В allowlist входят photo, document, video, audio, voice, sticker, animation, video_note и обе части LivePhoto; размер отдельного вложения ограничен 5 MiB, каждый отдельный запрос к Telegram — 15 секундами, общий HTTP-вызов — 630 секундами. Telegram `file_id` и `media_group_id`, нужные для скачивания, находятся только во внутренней `mcp_private.telegram_media`, не входят в `mcp_public`, manifest или generic `db.*` tools. Ранее опубликованный `file_unique_id` профиля остаётся частью reviewed manifest.
+- Tool исключает удалённые и помеченные как спам сообщения. MIME-типы и имена файлов нормализуются; пути не выдаются. Байты одного вложения ограничены до base64-кодирования; aggregate response cap не задан.
 
 ## Views
 
@@ -25,15 +34,16 @@
 | `post_history_entries` | `id` | 16 | RAG-карточки постов: summary, entities, angle и внешний факт. |
 | `search_runs` | `id` | 8 | Запуски поиска для комментариев. |
 | `telegram_chat_member_events` | `id` | 9 | События вступления, выхода и изменения статуса участника. |
-| `telegram_chat_member_snapshots` | `chat_id`, `telegram_user_id` | 6 | Текущий снимок статуса участника. |
+| `telegram_chat_member_snapshots` | `chat_id`, `telegram_user_id` | 7 | Текущий снимок статуса участника. |
 | `telegram_chat_notes` | `id` | 9 | Общие заметки публичного чата. |
 | `telegram_chat_users` | `chat_id`, `telegram_user_id` | 31 | Участники, activity-метрики и spam-разметка. |
 | `telegram_message_edits` | `id` | 8 | Наблюдаемые изменения сообщений. |
 | `telegram_message_reaction_counts` | `chat_id`, `message_id` | 6 | Агрегированные реакции сообщений. |
 | `telegram_message_reactions` | `id` | 9 | История изменений реакций. |
-| `telegram_messages` | `chat_id`, `message_id` | 34 | Текст, автор, reply-, media- и forwarded-метаданные сообщений публичного чата. |
-| `telegram_new_user_profile_audits` | `chat_id`, `telegram_user_id` | 91 | Признаки и результат антиспам-анализа нового участника. |
-| `telegram_profile_identity_observations` | `telegram_user_id`, `snapshot_key` | 7 | Наблюдения нормализованных имени, username и аватара. |
+| `telegram_messages` | `chat_id`, `message_id` | 50 | Текст, автор, reply-, media-, forwarded-метаданные, safe entities и safe Poll projection сообщений публичного чата. |
+| `telegram_new_user_profile_audits` | `chat_id`, `telegram_user_id` | 95 | Признаки и результат антиспам-анализа нового участника. |
+| `telegram_poll_options` | `chat_id`, `message_id`, `option_index` | 6 | Текст/кастомные emoji вариантов и агрегированные голоса без идентификаторов опроса и пользователей. |
+| `telegram_profile_identity_observations` | `observation_id` | 8 | Наблюдения нормализованных имени, username и аватара; составной снимок идентичности остаётся редактированным. |
 | `telegram_user_notes` | `id` | 11 | Заметки об участнике, привязанные к публичному чату. |
 | `telegram_user_profiles` | `telegram_user_id` | 28 | Безопасная typed-проекция профиля участника и metadata refresh. |
 | `voice_transcription_jobs` | `id` | 23 | Расшифровки голосовых и метаданные их обработки. |

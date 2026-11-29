@@ -359,4 +359,77 @@ mod tests {
         assert!(matches!(outcome, ControlFlow::Continue(_)));
         assert!(calls.0.lock().unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn every_pinned_update_kind_matches_its_explicit_router_disposition() {
+        use crate::telegram::type_inventory_tests::{
+            pinned_update_fixtures, update_kind_disposition, update_kind_name,
+        };
+
+        let calls = RouteCalls(Arc::new(Mutex::new(Vec::new())));
+        for (expected_name, fixture) in pinned_update_fixtures() {
+            let mut wire = serde_json::json!({"update_id": 1001});
+            wire.as_object_mut()
+                .expect("fixture envelope must be an object")
+                .extend(
+                    fixture
+                        .as_object()
+                        .expect("update fixture must be an object")
+                        .clone(),
+                );
+            let telegram_update: Update = serde_json::from_value(wire)
+                .unwrap_or_else(|error| panic!("{expected_name} Update failed to decode: {error}"));
+            assert_eq!(update_kind_name(&telegram_update.kind), expected_name);
+            let disposition = update_kind_disposition(&telegram_update.kind);
+
+            calls.0.lock().unwrap().clear();
+            let outcome = dispatch(telegram_update, &calls).await;
+            let invoked = calls.0.lock().unwrap().clone();
+            match (disposition, expected_name) {
+                ("routed_ingest", "Message") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["message"]);
+                }
+                ("routed_edit", "EditedMessage") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["edited"]);
+                }
+                ("routed_reaction_projection", "MessageReaction") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["reaction"]);
+                }
+                ("routed_reaction_projection", "MessageReactionCount") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["reaction_count"]);
+                }
+                ("routed_membership", "ChatMember") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["chat_member"]);
+                }
+                ("routed_membership", "MyChatMember") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, ["my_chat_member"]);
+                }
+                ("conditional_feature_route", "CallbackQuery") => {
+                    #[cfg(feature = "moderation")]
+                    {
+                        assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                        assert_eq!(invoked, ["callback"]);
+                    }
+                    #[cfg(not(feature = "moderation"))]
+                    {
+                        assert!(matches!(outcome, ControlFlow::Continue(_)));
+                        assert!(invoked.is_empty());
+                    }
+                }
+                ("no_general_public_ingest", _) => {
+                    assert!(matches!(outcome, ControlFlow::Continue(_)));
+                    assert!(invoked.is_empty());
+                }
+                other => {
+                    panic!("uncharacterized update router disposition: {expected_name} {other:?}")
+                }
+            }
+        }
+    }
 }

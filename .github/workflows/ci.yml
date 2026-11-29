@@ -67,6 +67,22 @@ jobs:
       - name: Compile isolated bounded fuzz targets
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
 
+      - name: Install pinned cargo-fuzz for deterministic MCP smoke
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Run fixed-seed MCP fuzz smoke
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo +nightly fuzz run mcp_jsonrpc -- -runs=1000 -seed=726238597 -max_len=131072 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_tool_args -- -runs=1000 -seed=726238598 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_db_validation -- -runs=1000 -seed=726238599 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_chat_validation -- -runs=1000 -seed=726238601 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_semantic_validation -- -runs=1000 -seed=726238602 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_http -- -runs=1000 -seed=726238600 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+
       - name: Check supported default and feature-disabled config matrix
         run: sh scripts/test_feature_matrix.sh
 

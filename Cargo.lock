@@ -3653,7 +3653,6 @@ dependencies = [
 [[package]]
 name = "teloxide-core"
 version = "0.17.0-rc.2"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=76591fdf626974fac492f1f8eb411b3e4f4d7601#76591fdf626974fac492f1f8eb411b3e4f4d7601"
 dependencies = [
  "bitflags",
  "bytes",
@@ -3759,6 +3758,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",

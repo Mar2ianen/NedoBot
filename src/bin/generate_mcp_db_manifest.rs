@@ -185,6 +185,7 @@ fn normalize_array_type(udt_name: &str) -> &str {
 fn primary_key(name: &str) -> Vec<String> {
     match name {
         "telegram_messages" => vec!["chat_id", "message_id"],
+        "telegram_poll_options" => vec!["chat_id", "message_id", "option_index"],
         "telegram_message_edits"
         | "telegram_message_reactions"
         | "post_comment_jobs"
@@ -203,7 +204,7 @@ fn primary_key(name: &str) -> Vec<String> {
         | "telegram_new_user_profile_audits" => vec!["chat_id", "telegram_user_id"],
         "telegram_chat_member_events" => vec!["id"],
         "telegram_message_reaction_counts" => vec!["chat_id", "message_id"],
-        "telegram_profile_identity_observations" => vec!["telegram_user_id", "snapshot_key"],
+        "telegram_profile_identity_observations" => vec!["observation_id"],
         _ => vec!["id"],
     }
     .into_iter()
@@ -214,6 +215,7 @@ fn primary_key(name: &str) -> Vec<String> {
 fn description(name: &str, instance_id: &str) -> String {
     match name {
         "telegram_messages" => format!("Сообщения публичного чата instance {instance_id}"),
+        "telegram_poll_options" => format!("Безопасные варианты опросов instance {instance_id}"),
         "telegram_chat_users" => format!("Участники и статистика instance {instance_id}"),
         "ask_runs" => "Публичные запуски /ask".into(),
         "ask_tool_calls" => "Безопасный аудит вызовов /ask".into(),

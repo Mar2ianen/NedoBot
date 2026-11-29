@@ -96,10 +96,10 @@ enum CaptchaStatus {
     Expiring,
 }
 
-impl TryFrom<&str> for CaptchaStatus {
-    type Error = anyhow::Error;
+impl std::str::FromStr for CaptchaStatus {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "preparing" => Ok(Self::Preparing),
             "setting_up" => Ok(Self::SettingUp),
@@ -113,6 +113,14 @@ impl TryFrom<&str> for CaptchaStatus {
             "expiring" => Ok(Self::Expiring),
             _ => anyhow::bail!("unknown risk captcha status: {value}"),
         }
+    }
+}
+
+impl TryFrom<&str> for CaptchaStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        std::str::FromStr::from_str(value)
     }
 }
 

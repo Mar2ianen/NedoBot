@@ -24,6 +24,7 @@ pub fn serialize_stored_messages(messages: &[Message]) -> anyhow::Result<serde_j
 /// Keeping `text` in dual-format rows also allows rolling back to the RC1 binary.
 pub fn deserialize_stored_message(mut value: serde_json::Value) -> serde_json::Result<Message> {
     add_expandable_quote_blocks(&mut value);
+    strip_legacy_expandable_quote_text(&mut value);
     serde_json::from_value(value)
 }
 
@@ -142,6 +143,19 @@ fn add_expandable_quote_blocks(value: &mut serde_json::Value) {
                 "blocks".to_owned(),
                 serde_json::json!([{"type": "paragraph", "text": text}]),
             );
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+fn strip_legacy_expandable_quote_text(value: &mut serde_json::Value) {
+    let result: Result<(), std::convert::Infallible> = visit_stored_quotes(value, |object| {
+        if object.contains_key("blocks") {
+            object.remove("text");
         }
         Ok(())
     });
@@ -588,6 +602,95 @@ mod tests {
         assert_eq!(utf16_range(text, 1, 1), None);
         assert_eq!(utf16_range(text, 3, 1), None);
         assert_eq!(utf16_range(text, usize::MAX, 1), None);
+    }
+
+    #[cfg(any(feature = "ask", feature = "moderation"))]
+    #[test]
+    fn generated_utf16_entity_ranges_match_unicode_scalar_boundaries() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0x10_08_04_03_02_01_00_01);
+        let strategy = (
+            prop::collection::vec(any::<char>(), 1..=64),
+            any::<usize>(),
+            any::<usize>(),
+        );
+        let mut runner = TestRunner::new(Config {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&strategy, |(characters, start_seed, length_seed)| {
+                let text = characters.iter().collect::<String>();
+                let start_index = start_seed % characters.len();
+                let end_index = start_index + 1 + length_seed % (characters.len() - start_index);
+                let prefix = characters[..start_index].iter().collect::<String>();
+                let selected = characters[start_index..end_index]
+                    .iter()
+                    .collect::<String>();
+                let expected_start = prefix.len();
+                let expected_end = expected_start + selected.len();
+                let offset = prefix.encode_utf16().count();
+                let length = selected.encode_utf16().count();
+                prop_assert_eq!(
+                    utf16_range(&text, offset, length),
+                    Some(expected_start..expected_end)
+                );
+
+                if let Some((index, character)) = characters
+                    .iter()
+                    .enumerate()
+                    .find(|(_, character)| character.len_utf16() == 2)
+                {
+                    let preceding = characters[..index]
+                        .iter()
+                        .map(|character| character.len_utf16())
+                        .sum::<usize>();
+                    prop_assert!(
+                        utf16_range(&text, preceding + 1, 1).is_none(),
+                        "UTF-16 offset split the surrogate pair for {character:?}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|error| panic!(
+                "case_id=mcp-utf16-entity-range seed={seed} replay=sh scripts/replay_quality_case.sh mcp-utf16-entity-range {seed}: {error}"
+            ));
+    }
+
+    #[cfg(any(feature = "ask", feature = "moderation"))]
+    #[test]
+    fn utf16_entity_ranges_preserve_adversarial_unicode_scalars() {
+        let text = "A\u{0301}é e\u{0301}👩‍👩‍👧‍👦\u{202E}אב\u{200B}🇷🇺";
+        let mut byte_offset = 0;
+        let mut utf16_offset = 0;
+        for character in text.chars() {
+            let byte_end = byte_offset + character.len_utf8();
+            let utf16_length = character.len_utf16();
+            assert_eq!(
+                utf16_range(text, utf16_offset, utf16_length),
+                Some(byte_offset..byte_end),
+                "scalar {character:?} must keep its original byte span"
+            );
+            if utf16_length == 2 {
+                assert!(
+                    utf16_range(text, utf16_offset + 1, 1).is_none(),
+                    "entity offset must not split the surrogate pair for {character:?}"
+                );
+            }
+            byte_offset = byte_end;
+            utf16_offset += utf16_length;
+        }
+        assert_eq!(byte_offset, text.len());
+        assert_eq!(utf16_offset, text.encode_utf16().count());
     }
 
     #[test]
