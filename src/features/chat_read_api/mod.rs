@@ -2,6 +2,7 @@
 
 use anyhow::{Context, bail};
 use sqlx::{PgConnection, PgPool};
+use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 
 pub mod catalog;
@@ -53,6 +54,12 @@ impl ChatReadApi {
         let mut lease = self.scope_lease.lock().await;
         if lease.is_none() {
             let mut connection = self.pool.acquire().await?;
+            let lease_application_name = format!("nedobot-mcp-scope-lease-{}", std::process::id());
+            sqlx::query("select set_config('application_name', $1, false)")
+                .bind(lease_application_name)
+                .execute(&mut *connection)
+                .await
+                .context("cannot label MCP scope lease connection")?;
             sqlx::query("select pg_advisory_lock_shared($1)")
                 .bind(types::MCP_INSTANCE_SCOPE_LOCK_KEY)
                 .execute(&mut *connection)
@@ -86,13 +93,15 @@ impl ChatReadApi {
         &self,
         request: &MessageSearchRequest,
     ) -> anyhow::Result<MessageSearchPage> {
-        service::search_messages_with_semantic(
+        let mut page = service::search_messages_with_semantic(
             &self.pool,
             self.scope.discussion_chat_id,
             request,
             self.semantic_search.as_ref(),
         )
-        .await
+        .await?;
+        self.enrich_messages(&mut page.messages).await?;
+        Ok(page)
     }
 
     pub async fn count_messages(&self, request: &MessageSearchRequest) -> anyhow::Result<i64> {
@@ -115,7 +124,10 @@ impl ChatReadApi {
         &self,
         request: &RecentMessagesRequest,
     ) -> anyhow::Result<Vec<ChatMessage>> {
-        service::recent_messages(&self.pool, self.scope.discussion_chat_id, request).await
+        let mut messages =
+            service::recent_messages(&self.pool, self.scope.discussion_chat_id, request).await?;
+        self.enrich_messages(&mut messages).await?;
+        Ok(messages)
     }
 
     pub async fn message_context(
@@ -124,18 +136,36 @@ impl ChatReadApi {
         before: i64,
         after: i64,
     ) -> anyhow::Result<Vec<ChatMessage>> {
-        service::message_context(
+        let mut messages = service::message_context(
             &self.pool,
             self.scope.discussion_chat_id,
             message_id,
             before,
             after,
         )
-        .await
+        .await?;
+        self.enrich_messages(&mut messages).await?;
+        Ok(messages)
+    }
+
+    /// Returns an explicitly sanitized, paged RichMessage block tree.
+    pub async fn rich_message_projection(
+        &self,
+        message_id: i32,
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(self
+            .rich_message_projections(&[message_id], offset, limit)
+            .await?
+            .remove(&message_id))
     }
 
     pub async fn reply_thread(&self, message_id: i32) -> anyhow::Result<Vec<ChatMessage>> {
-        service::reply_thread(&self.pool, self.scope.discussion_chat_id, message_id).await
+        let mut messages =
+            service::reply_thread(&self.pool, self.scope.discussion_chat_id, message_id).await?;
+        self.enrich_messages(&mut messages).await?;
+        Ok(messages)
     }
 
     pub async fn user_interactions(
@@ -144,14 +174,86 @@ impl ChatReadApi {
         second_user_id: i64,
         limit: i64,
     ) -> anyhow::Result<Vec<ChatInteraction>> {
-        service::user_interactions(
+        let mut interactions = service::user_interactions(
             &self.pool,
             self.scope.discussion_chat_id,
             first_user_id,
             second_user_id,
             limit,
         )
-        .await
+        .await?;
+        let mut ids = Vec::with_capacity(interactions.len().saturating_mul(2));
+        for interaction in &interactions {
+            ids.push(interaction.message.message_id);
+            if let Some(replied_to) = &interaction.replied_to {
+                ids.push(replied_to.message_id);
+            }
+        }
+        let projections = self
+            .rich_message_projections(
+                &ids,
+                0,
+                crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
+            )
+            .await?;
+        for interaction in &mut interactions {
+            interaction.message.rich_message =
+                projections.get(&interaction.message.message_id).cloned();
+            if let Some(replied_to) = &mut interaction.replied_to {
+                replied_to.rich_message = projections.get(&replied_to.message_id).cloned();
+            }
+        }
+        Ok(interactions)
+    }
+
+    async fn enrich_messages(&self, messages: &mut [ChatMessage]) -> anyhow::Result<()> {
+        let ids = messages
+            .iter()
+            .map(|message| message.message_id)
+            .collect::<Vec<_>>();
+        let projections = self
+            .rich_message_projections(
+                &ids,
+                0,
+                crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
+            )
+            .await?;
+        for message in messages {
+            message.rich_message = projections.get(&message.message_id).cloned();
+        }
+        Ok(())
+    }
+
+    async fn rich_message_projections(
+        &self,
+        message_ids: &[i32],
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<BTreeMap<i32, serde_json::Value>> {
+        let mut message_ids = message_ids.to_vec();
+        message_ids.sort_unstable();
+        message_ids.dedup();
+        if message_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let rows = sqlx::query_as::<_, (i32, serde_json::Value)>(
+            "select message_id, rich_message from mcp_private.telegram_rich_messages where chat_id = $1 and message_id = any($2)",
+        )
+        .bind(self.scope.discussion_chat_id)
+        .bind(&message_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(message_id, raw)| {
+                let rich: teloxide::types::RichMessage = serde_json::from_value(raw)
+                    .context("stored RichMessage does not match the pinned Telegram schema")?;
+                Ok((
+                    message_id,
+                    crate::telegram::rich_content::public_projection(&rich, offset, limit),
+                ))
+            })
+            .collect()
     }
 
     pub async fn user_profile(
@@ -175,12 +277,24 @@ impl ChatReadApi {
         .await
     }
 
-    pub async fn chat_notes(&self) -> anyhow::Result<Vec<semantic::Note>> {
-        semantic::chat_notes(&self.pool, self.scope.discussion_chat_id).await
+    pub async fn chat_notes(&self, limit: i64, offset: i64) -> anyhow::Result<semantic::NotePage> {
+        semantic::chat_notes(&self.pool, self.scope.discussion_chat_id, limit, offset).await
     }
 
-    pub async fn user_notes(&self, telegram_user_id: i64) -> anyhow::Result<Vec<semantic::Note>> {
-        semantic::user_notes(&self.pool, self.scope.discussion_chat_id, telegram_user_id).await
+    pub async fn user_notes(
+        &self,
+        telegram_user_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<semantic::NotePage> {
+        semantic::user_notes(
+            &self.pool,
+            self.scope.discussion_chat_id,
+            telegram_user_id,
+            limit,
+            offset,
+        )
+        .await
     }
 
     pub async fn select_public(

@@ -37,10 +37,10 @@ impl VoiceJobStatus {
     }
 }
 
-impl TryFrom<&str> for VoiceJobStatus {
-    type Error = anyhow::Error;
+impl std::str::FromStr for VoiceJobStatus {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "retry_wait" => Ok(Self::RetryWait),
@@ -55,6 +55,14 @@ impl TryFrom<&str> for VoiceJobStatus {
             "skipped" => Ok(Self::Skipped),
             _ => anyhow::bail!("unknown voice transcription status: {value}"),
         }
+    }
+}
+
+impl TryFrom<&str> for VoiceJobStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        std::str::FromStr::from_str(value)
     }
 }
 

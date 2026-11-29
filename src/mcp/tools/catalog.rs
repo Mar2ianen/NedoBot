@@ -8,7 +8,7 @@ use crate::features::chat_read_api::ChatReadApi;
 
 use super::invalid_arguments;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListTablesInput {}
 
@@ -18,7 +18,7 @@ pub struct ListTablesOutput {
     pub tables: Vec<Value>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DescribeTableInput {
     pub table: String,

@@ -64,11 +64,15 @@ limits и PostgreSQL read-only ACL/statement timeout сохранены. Вне�
 
 ## Полные поля reviewed базы
 
-Обычный db.select ограничивает text-cell и сообщает truncation. Новый
-db.read_text читает только одну text-колонку уже разрешённой manifest view по
-её полному primary key, с limit=1..12000 и offset. Для продолжения передавать
-next_offset и revision. revision — MD5 выбранного текста для обнаружения
-редактирования между страницами, не credential и не механизм авторизации.
+Обычный db.select ограничивает text-cell/JSON-cell и сообщает truncation. Новый
+db.read_text читает одну text- или JSONB-колонку уже разрешённой manifest view
+по её полному primary key, с limit=1..12000 и offset. Для продолжения передавать
+next_offset и revision. JSONB сериализуется в JSON, рекурсивно проходит ту же
+редакцию чувствительных ключей, что и db.select, и ограничен 1 MiB исходного
+значения; более крупные JSONB получают явную ошибку инструмента. Для text
+revision — MD5 исходного текста; для JSONB — SHA-256 сериализованного sanitised
+JSON. revision обнаруживает редактирование между страницами, это не credential
+и не механизм авторизации.
 
 ```json
 {"table":"voice_transcription_jobs","column":"raw_transcript","key":{"id":123},"offset":0,"limit":6000}

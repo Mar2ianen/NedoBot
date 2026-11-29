@@ -22,10 +22,10 @@ pub enum NewUserAuditStatus {
     Failed,
 }
 
-impl TryFrom<&str> for NewUserAuditStatus {
-    type Error = anyhow::Error;
+impl std::str::FromStr for NewUserAuditStatus {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "processing" => Ok(Self::Processing),
@@ -34,6 +34,14 @@ impl TryFrom<&str> for NewUserAuditStatus {
             "failed" => Ok(Self::Failed),
             _ => anyhow::bail!("unknown new-user audit status: {value}"),
         }
+    }
+}
+
+impl TryFrom<&str> for NewUserAuditStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        std::str::FromStr::from_str(value)
     }
 }
 
@@ -58,10 +66,10 @@ pub enum MaterializationStatus {
     Stale,
 }
 
-impl TryFrom<&str> for MaterializationStatus {
-    type Error = anyhow::Error;
+impl std::str::FromStr for MaterializationStatus {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "processing" => Ok(Self::Processing),
@@ -70,6 +78,14 @@ impl TryFrom<&str> for MaterializationStatus {
             "stale" => Ok(Self::Stale),
             _ => anyhow::bail!("unknown new-user audit materialization status: {value}"),
         }
+    }
+}
+
+impl TryFrom<&str> for MaterializationStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        std::str::FromStr::from_str(value)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Bounded photo and document delivery for public-chat messages.
+//! Bounded file delivery for public-chat media messages.
 
 use std::{
     env, io,
@@ -13,7 +13,7 @@ use rmcp::{
     model::{CallToolResult, ContentBlock, ResourceContents},
     schemars::{self, JsonSchema},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use teloxide::{Bot, net::Download, prelude::Requester, types::FileId};
 use tokio::io::AsyncWrite;
 
@@ -33,6 +33,10 @@ pub struct TelegramMediaConfig {
 }
 
 impl TelegramMediaConfig {
+    pub(crate) fn from_bot(bot: Bot) -> Self {
+        Self { bot }
+    }
+
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         let enabled = env::var_os(ENABLED_ENV)
             .map(|value| {
@@ -68,9 +72,7 @@ impl TelegramMediaConfig {
             "{TELEGRAM_BOT_TOKEN_ENV} has an invalid format"
         );
 
-        Ok(Some(Self {
-            bot: Bot::new(token),
-        }))
+        Ok(Some(Self::from_bot(Bot::new(token))))
     }
 
     async fn download(
@@ -78,12 +80,22 @@ impl TelegramMediaConfig {
         file_id: &str,
         declared_size: Option<i64>,
     ) -> Result<Vec<u8>, DownloadError> {
-        if declared_size.is_some_and(|size| size > MAX_MEDIA_BYTES as i64) {
+        self.download_with_timeout(file_id, declared_size, HTTP_TIMEOUT)
+            .await
+    }
+
+    async fn download_with_timeout(
+        &self,
+        file_id: &str,
+        declared_size: Option<i64>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, DownloadError> {
+        if declared_size.is_some_and(|size| size < 0 || size > MAX_MEDIA_BYTES as i64) {
             return Err(DownloadError::TooLarge(
                 declared_size.unwrap_or_default() as u64
             ));
         }
-        tokio::time::timeout(HTTP_TIMEOUT, self.download_bounded(file_id))
+        tokio::time::timeout(timeout, self.download_bounded(file_id))
             .await
             .map_err(|_| DownloadError::Provider)?
     }
@@ -114,13 +126,14 @@ impl TelegramMediaConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetMediaInput {
-    /// ID of a public-chat message containing a photo or a document.
+    /// ID of a public-chat message containing supported media.
     pub message_id: i32,
 }
 
+#[derive(Debug)]
 enum DownloadError {
     TooLarge(u64),
     Provider,
@@ -144,14 +157,11 @@ pub async fn get_media(
         .map_err(|_| read_error("media metadata lookup failed"))?;
     if attachments.is_empty() {
         return Ok(tool_error(
-            "В сообщении нет доступной фотографии или небольшого файла.",
+            "В сообщении нет доступного вложения поддерживаемого типа.",
         ));
     }
 
-    let mut content = Vec::with_capacity(attachments.len() * 2);
-    for attachment in attachments {
-        append_attachment(&mut content, config, attachment).await;
-    }
+    let content = retrieve_attachments(config, attachments).await;
     if content
         .iter()
         .all(|block| matches!(block, ContentBlock::Text(_)))
@@ -159,6 +169,17 @@ pub async fn get_media(
         return Ok(CallToolResult::error(content));
     }
     Ok(CallToolResult::success(content))
+}
+
+async fn retrieve_attachments(
+    config: &TelegramMediaConfig,
+    attachments: Vec<ChatMediaAttachment>,
+) -> Vec<ContentBlock> {
+    let mut content = Vec::with_capacity(attachments.len().saturating_mul(2));
+    for attachment in attachments {
+        append_attachment(&mut content, config, attachment).await;
+    }
+    content
 }
 
 async fn append_attachment(
@@ -172,7 +193,7 @@ async fn append_attachment(
         .await
     {
         Ok(bytes) => match attachment.media_kind.as_str() {
-            "photo" => {
+            kind if is_photo_kind(kind) => {
                 content.push(ContentBlock::text(format!(
                     "Фото из сообщения {} ({} байт)",
                     attachment.message_id,
@@ -180,10 +201,10 @@ async fn append_attachment(
                 )));
                 content.push(ContentBlock::image(BASE64.encode(bytes), "image/jpeg"));
             }
-            "document" => {
+            _ => {
                 let uri = format!(
-                    "nedonews://telegram-media/{}/document",
-                    attachment.message_id
+                    "nedonews://telegram-media/{}/{}",
+                    attachment.message_id, attachment.media_kind
                 );
                 content.push(ContentBlock::text(format!(
                     "Файл {display_name} из сообщения {} ({} байт)",
@@ -192,42 +213,113 @@ async fn append_attachment(
                 )));
                 content.push(ContentBlock::resource(
                     ResourceContents::blob(BASE64.encode(bytes), uri)
-                        .with_mime_type("application/octet-stream"),
+                        .with_mime_type(resource_mime_type(&attachment)),
                 ));
             }
-            _ => content.push(ContentBlock::text(
-                "Этот тип вложения не поддерживается.",
-            )),
         },
-        Err(DownloadError::TooLarge(size)) => content.push(ContentBlock::text(format!(
-            "Файл {display_name} пропущен: размер {size} байт превышает лимит {MAX_MEDIA_BYTES} байт."
-        ))),
-        Err(DownloadError::Provider) => content.push(ContentBlock::text(format!(
-            "Не удалось получить {display_name} из Telegram."
-        ))),
+        Err(DownloadError::TooLarge(size)) => {
+            content.push(ContentBlock::text(format!(
+                "Файл {display_name} пропущен: размер {size} байт превышает лимит {MAX_MEDIA_BYTES} байт."
+            )));
+        }
+        Err(DownloadError::Provider) => {
+            content.push(ContentBlock::text(format!(
+                "Не удалось получить {display_name} из Telegram."
+            )));
+        }
     }
 }
 
 fn attachment_name(attachment: &ChatMediaAttachment) -> String {
-    if attachment.media_kind == "photo" {
+    if is_photo_kind(&attachment.media_kind) {
         return format!("message-{}.jpg", attachment.message_id);
     }
+    let media_kind = [
+        "video_note",
+        "live_photo",
+        "animation",
+        "document",
+        "audio",
+        "voice",
+        "sticker",
+        "video",
+    ]
+    .into_iter()
+    .find(|kind| attachment.media_kind.ends_with(kind))
+    .unwrap_or(attachment.media_kind.as_str());
+    let fallback = match media_kind {
+        "video" | "video_note" | "animation" | "live_photo" => "telegram-video.mp4",
+        "audio" => "telegram-audio.mp3",
+        "voice" => "telegram-voice.ogg",
+        "sticker" => match attachment.mime_type.as_deref() {
+            Some("application/x-tgsticker") => "telegram-sticker.tgs",
+            Some("video/webm") => "telegram-sticker.webm",
+            _ => "telegram-sticker.webp",
+        },
+        _ => "document.bin",
+    };
     let name = attachment
         .file_name
         .as_deref()
-        .unwrap_or("document.bin")
+        .unwrap_or(fallback)
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("document.bin")
+        .unwrap_or(fallback)
         .chars()
         .filter(|character| !character.is_control())
         .take(120)
         .collect::<String>();
     if name.trim().is_empty() {
-        "document.bin".to_owned()
+        fallback.to_owned()
     } else {
         name
     }
+}
+
+fn resource_mime_type(attachment: &ChatMediaAttachment) -> String {
+    if is_photo_kind(&attachment.media_kind) {
+        return "image/jpeg".to_owned();
+    }
+    if let Some(mime_type) = attachment
+        .mime_type
+        .as_deref()
+        .and_then(normalize_mime_type)
+    {
+        return mime_type;
+    }
+    match attachment.media_kind.as_str() {
+        "video" | "video_note" | "animation" | "live_photo" => "video/mp4",
+        "audio" => "audio/mpeg",
+        "voice" => "audio/ogg",
+        "sticker" => "image/webp",
+        _ => "application/octet-stream",
+    }
+    .to_owned()
+}
+
+fn is_photo_kind(media_kind: &str) -> bool {
+    matches!(media_kind, "photo" | "live_photo_photo" | "poll_photo")
+        || (media_kind.ends_with("_photo")
+            && media_kind != "live_photo"
+            && !media_kind.ends_with("_live_photo"))
+}
+
+fn normalize_mime_type(value: &str) -> Option<String> {
+    if value.len() > 127 || !value.is_ascii() {
+        return None;
+    }
+    let (kind, subtype) = value.split_once('/')?;
+    let token = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    (token(kind) && token(subtype) && !subtype.contains('/')).then(|| value.to_ascii_lowercase())
 }
 
 struct BoundedMediaWriter {
@@ -280,12 +372,447 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn bounded_media_writer_accepts_exact_limit_and_rejects_partial_overflow() {
-        let mut writer = BoundedMediaWriter::new(4);
-        writer.write_all(b"abcd").await.unwrap();
+    async fn declared_oversize_is_rejected_before_calling_telegram() {
+        let config = TelegramMediaConfig {
+            bot: Bot::new("123:test"),
+        };
+
+        let error = config
+            .download("file-id", Some((MAX_MEDIA_BYTES + 1) as i64))
+            .await
+            .expect_err("declared oversize must be rejected before network access");
+
+        assert!(matches!(error, DownloadError::TooLarge(size) if size == MAX_MEDIA_BYTES + 1));
+        let error = config
+            .download("file-id", Some(-1))
+            .await
+            .expect_err("negative file sizes must be rejected");
+        assert!(matches!(error, DownloadError::TooLarge(_)));
+    }
+
+    #[tokio::test]
+    async fn provider_reported_oversize_is_rejected_before_file_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let response = format!(
+                "{{\"ok\":true,\"result\":{{\"file_id\":\"file-id\",\"file_unique_id\":\"unique-id\",\"file_size\":{},\"file_path\":\"should-not-download.bin\"}}}}",
+                MAX_MEDIA_BYTES + 1
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        });
+        let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
+        let config = TelegramMediaConfig { bot };
+
+        let error = config
+            .download_bounded("file-id")
+            .await
+            .expect_err("provider-reported oversize must be rejected");
+
+        assert!(matches!(error, DownloadError::TooLarge(size) if size == MAX_MEDIA_BYTES + 1));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn declared_and_provider_reported_boundary_limits_are_downloadable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for file_size in [MAX_MEDIA_BYTES - 1, MAX_MEDIA_BYTES] {
+                for request_index in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0_u8; 2048];
+                    let _ = stream.read(&mut request).unwrap();
+                    if request_index == 0 {
+                        let response = format!(
+                            "{{\"ok\":true,\"result\":{{\"file_id\":\"file-id\",\"file_unique_id\":\"unique-id\",\"file_size\":{},\"file_path\":\"file.bin\"}}}}",
+                            file_size
+                        );
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        )
+                        .unwrap();
+                    } else {
+                        let bytes = vec![b'x'; file_size as usize];
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&bytes).unwrap();
+                    }
+                }
+            }
+        });
+        let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
+        let config = TelegramMediaConfig { bot };
+
+        for file_size in [MAX_MEDIA_BYTES - 1, MAX_MEDIA_BYTES] {
+            let bytes = config
+                .download("file-id", Some(file_size as i64))
+                .await
+                .expect("declared and provider-reported boundary limits must remain accepted");
+            assert_eq!(bytes.len(), file_size as usize);
+        }
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_timeout_is_reported_without_returning_partial_media() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+            else {
+                return false;
+            };
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let response = r#"{"ok":true,"result":{"file_id":"file-id","file_unique_id":"unique-id","file_size":4,"file_path":"file.bin"}}"#;
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            true
+        });
+        let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
+        let config = TelegramMediaConfig { bot };
+
+        let result = config
+            .download_with_timeout("file-id", Some(4), Duration::from_millis(500))
+            .await;
+
+        assert!(
+            server.await.unwrap(),
+            "mock Telegram API must receive the request"
+        );
+        assert!(
+            matches!(result, Err(DownloadError::Provider)),
+            "slow Telegram file API must time out without returning media"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_byte_file_is_not_rejected_as_a_negative_size() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                r#"{"ok":true,"result":{"file_id":"empty-file","file_unique_id":"empty-unique","file_size":0,"file_path":"empty.bin"}}"#,
+                "",
+            ] {
+                let Ok(Ok((mut stream, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    return false;
+                };
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).await;
+                let (content_type, body) = if response.is_empty() {
+                    ("application/octet-stream", "")
+                } else {
+                    ("application/json", response)
+                };
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(wire.as_bytes()).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+        let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
+        let config = TelegramMediaConfig { bot };
+
+        let result = config
+            .download_with_timeout("empty-file", Some(0), Duration::from_secs(2))
+            .await;
+
+        assert!(
+            server.await.unwrap(),
+            "mock Telegram API must receive both requests"
+        );
+        assert!(
+            result
+                .expect("zero-byte file is a valid empty download")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_telegram_api_retrieves_each_supported_media_kind() {
+        let attachments = [
+            ("photo", Some("image/jpeg")),
+            ("video", Some("video/mp4")),
+            ("document", Some("application/pdf")),
+            ("audio", Some("audio/mpeg")),
+            ("voice", Some("audio/ogg")),
+            ("sticker", Some("image/webp")),
+            ("animation", Some("video/mp4")),
+            ("video_note", Some("video/mp4")),
+            ("live_photo", Some("video/mp4")),
+            ("live_photo_photo", Some("image/jpeg")),
+            ("poll_photo", Some("image/jpeg")),
+            ("poll_option_0_photo", Some("image/jpeg")),
+            ("poll_option_1_video", Some("video/mp4")),
+            ("poll_option_2_live_photo", Some("video/mp4")),
+            ("poll_option_2_live_photo_photo", Some("image/jpeg")),
+            ("poll_animation", Some("video/mp4")),
+            ("poll_audio", Some("audio/mpeg")),
+            ("poll_document", Some("application/pdf")),
+            ("poll_sticker", Some("image/webp")),
+            ("poll_live_photo", Some("video/mp4")),
+            ("poll_live_photo_photo", Some("image/jpeg")),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (media_kind, mime_type))| ChatMediaAttachment {
+            message_id: index as i32 + 1,
+            media_kind: media_kind.to_owned(),
+            file_id: format!("file-{index}"),
+            file_size: Some(4),
+            file_name: None,
+            mime_type: mime_type.map(str::to_owned),
+        })
+        .collect::<Vec<_>>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let request_count = attachments.len();
+        let server = std::thread::spawn(move || {
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                let response = r#"{"ok":true,"result":{"file_id":"file","file_unique_id":"unique","file_size":4,"file_path":"media.bin"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA"
+                )
+                .unwrap();
+            }
+        });
+        let config = TelegramMediaConfig {
+            bot: Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap()),
+        };
+
+        let blocks = retrieve_attachments(&config, attachments).await;
+
+        server.join().unwrap();
+        assert_eq!(
+            blocks.len(),
+            42,
+            "each attachment returns a label and payload"
+        );
+        for (index, (media_kind, expected_mime)) in [
+            ("photo", "image/jpeg"),
+            ("video", "video/mp4"),
+            ("document", "application/pdf"),
+            ("audio", "audio/mpeg"),
+            ("voice", "audio/ogg"),
+            ("sticker", "image/webp"),
+            ("animation", "video/mp4"),
+            ("video_note", "video/mp4"),
+            ("live_photo", "video/mp4"),
+            ("live_photo_photo", "image/jpeg"),
+            ("poll_photo", "image/jpeg"),
+            ("poll_option_0_photo", "image/jpeg"),
+            ("poll_option_1_video", "video/mp4"),
+            ("poll_option_2_live_photo", "video/mp4"),
+            ("poll_option_2_live_photo_photo", "image/jpeg"),
+            ("poll_animation", "video/mp4"),
+            ("poll_audio", "audio/mpeg"),
+            ("poll_document", "application/pdf"),
+            ("poll_sticker", "image/webp"),
+            ("poll_live_photo", "video/mp4"),
+            ("poll_live_photo_photo", "image/jpeg"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = &blocks[index * 2 + 1];
+            if is_photo_kind(media_kind) {
+                assert!(matches!(payload, ContentBlock::Image(_)));
+            } else {
+                let ContentBlock::Resource(resource) = payload else {
+                    panic!("{media_kind} must use an MCP resource block");
+                };
+                assert!(matches!(
+                    &resource.resource,
+                    ResourceContents::BlobResourceContents {
+                        mime_type: Some(mime),
+                        ..
+                    } if mime == expected_mime
+                ));
+            }
+        }
+        assert!(blocks.iter().all(|block| match block {
+            ContentBlock::Text(text) => !text.text.contains("media.bin"),
+            _ => true,
+        }));
+    }
+
+    #[tokio::test]
+    async fn retrieves_every_photo_in_a_large_album_without_an_aggregate_cap() {
+        const PHOTO_COUNT: usize = 2048;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(300);
+            let accept_connection = || loop {
+                if server_stop.load(Ordering::Acquire) {
+                    break None;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => break Some(stream),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let mut served = 0;
+            for _ in 0..PHOTO_COUNT {
+                let Some(mut stream) = accept_connection() else {
+                    return served;
+                };
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                let response = r#"{"ok":true,"result":{"file_id":"photo-file","file_unique_id":"photo-unique","file_size":5,"file_path":"photo.bin"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+
+                let Some(mut stream) = accept_connection() else {
+                    return served;
+                };
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nphoto"
+                )
+                .unwrap();
+                served += 1;
+            }
+            served
+        });
+        let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
+        let config = TelegramMediaConfig { bot };
+        let attachments = (1..=PHOTO_COUNT)
+            .map(|message_id| ChatMediaAttachment {
+                message_id: message_id as i32,
+                media_kind: "photo".to_owned(),
+                file_id: "photo-file".to_owned(),
+                file_size: Some(5),
+                file_name: None,
+                mime_type: Some("image/jpeg".to_owned()),
+            })
+            .collect();
+
+        let content = retrieve_attachments(&config, attachments).await;
+        stop.store(true, Ordering::Release);
+        let served = server.join().unwrap();
+
+        assert_eq!(served, PHOTO_COUNT);
+        assert_eq!(content.len(), PHOTO_COUNT * 2);
+        assert_eq!(
+            content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image(_)))
+                .count(),
+            PHOTO_COUNT
+        );
+        let response = serde_json::to_value(CallToolResult::success(content)).unwrap();
+        let blocks = response["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), PHOTO_COUNT * 2);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "image")
+                .count(),
+            PHOTO_COUNT
+        );
+        let (pairs, remainder) = blocks.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for (index, pair) in pairs.iter().enumerate() {
+            assert_eq!(pair[0]["type"], "text");
+            assert!(
+                pair[0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&format!("сообщения {}", index + 1)))
+            );
+            assert_eq!(pair[1]["type"], "image");
+            assert_eq!(pair[1]["mimeType"], "image/jpeg");
+            assert_eq!(
+                BASE64.decode(pair[1]["data"].as_str().unwrap()).unwrap(),
+                b"photo"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_media_writer_enforces_the_five_mib_boundary() {
+        let mut writer = BoundedMediaWriter::new(MAX_MEDIA_BYTES as usize);
+        let below_limit = vec![0; MAX_MEDIA_BYTES as usize - 1];
+        writer.write_all(&below_limit).await.unwrap();
+        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize - 1);
+        writer.write_all(b"x").await.unwrap();
+        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize);
 
         let error = writer
             .write_all(b"e")
@@ -293,7 +820,60 @@ mod tests {
             .expect_err("the first byte beyond the limit must fail");
 
         assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(writer.bytes, b"abcd");
-        assert_eq!(writer.exceeded_at, Some(5));
+        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize);
+        assert_eq!(writer.exceeded_at, Some(MAX_MEDIA_BYTES as usize + 1));
+    }
+
+    #[test]
+    fn attachment_name_drops_paths_and_control_characters() {
+        let attachment = ChatMediaAttachment {
+            message_id: 7,
+            media_kind: "document".to_owned(),
+            file_id: "internal-file-id".to_owned(),
+            file_size: None,
+            file_name: Some("../../private\nreport.txt".to_owned()),
+            mime_type: Some("application/pdf".to_owned()),
+        };
+
+        assert_eq!(attachment_name(&attachment), "privatereport.txt");
+        assert_eq!(resource_mime_type(&attachment), "application/pdf");
+    }
+
+    #[test]
+    fn media_fallback_names_and_mime_types_are_typed_and_sanitized() {
+        let attachment = |media_kind: &str, mime_type: Option<&str>| ChatMediaAttachment {
+            message_id: 8,
+            media_kind: media_kind.to_owned(),
+            file_id: "internal-file-id".to_owned(),
+            file_size: None,
+            file_name: None,
+            mime_type: mime_type.map(str::to_owned),
+        };
+
+        let voice = attachment("voice", None);
+        assert_eq!(attachment_name(&voice), "telegram-voice.ogg");
+        assert_eq!(resource_mime_type(&voice), "audio/ogg");
+
+        let live_photo_clip = attachment("live_photo", None);
+        assert_eq!(attachment_name(&live_photo_clip), "telegram-video.mp4");
+        assert_eq!(resource_mime_type(&live_photo_clip), "video/mp4");
+
+        let live_photo_still = attachment("live_photo_photo", None);
+        assert_eq!(attachment_name(&live_photo_still), "message-8.jpg");
+        assert_eq!(resource_mime_type(&live_photo_still), "image/jpeg");
+
+        let animated_sticker = attachment("sticker", Some("application/x-tgsticker"));
+        assert_eq!(attachment_name(&animated_sticker), "telegram-sticker.tgs");
+        assert_eq!(
+            resource_mime_type(&animated_sticker),
+            "application/x-tgsticker"
+        );
+
+        let document = attachment("document", Some("text/plain\r\nX-Evil: true"));
+        assert_eq!(resource_mime_type(&document), "application/octet-stream");
+        assert_eq!(
+            normalize_mime_type("Application/PDF").as_deref(),
+            Some("application/pdf")
+        );
     }
 }

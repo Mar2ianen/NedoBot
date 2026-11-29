@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use rmcp::schemars::{self, JsonSchema};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{invalid_arguments, read_error};
 use crate::features::chat_read_api::{ChatReadApi, query};
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SelectInput {
     pub table: String,
@@ -22,7 +22,7 @@ pub struct SelectInput {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FetchRowInput {
     pub table: String,
@@ -31,17 +31,17 @@ pub struct FetchRowInput {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadTextInput {
     pub table: String,
     pub column: String,
     /// Только полный primary key строки разрешённой view.
     pub key: BTreeMap<String, Value>,
-    /// Смещение в символах Unicode, не байтах.
+    /// Смещение в символах Unicode, не байтах. Для JSONB это сериализованный sanitised JSON.
     #[serde(default)]
     pub offset: i64,
-    /// От 1 до 12000 символов; по умолчанию 6000.
+    /// От 1 до 12000 символов; по умолчанию 6000. JSONB ограничен 1 MiB до сериализации.
     pub limit: Option<i64>,
     /// revision предыдущей страницы, чтобы не смешивать отредактированные версии.
     pub revision: Option<String>,
@@ -58,18 +58,22 @@ pub async fn read_text(api: &ChatReadApi, input: ReadTextInput) -> Result<Value,
     };
     query::validate_text_read(api.catalog(), &request)
         .map_err(|error| invalid_arguments(error.to_string()))?;
-    api.read_public_text(request)
-        .await
-        .map_err(|_| read_error("text page unavailable or revision changed; restart at offset 0"))
+    api.read_public_text(request).await.map_err(|error| {
+        if error.downcast_ref::<query::JsonbValueTooLarge>().is_some() {
+            read_error("JSONB value exceeds the 1 MiB read limit")
+        } else {
+            read_error("text page unavailable or revision changed; restart at offset 0")
+        }
+    })
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CountInput {
     pub table: String,
     #[serde(default)]
     pub filters: Vec<FilterInput>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AggregateInput {
     pub table: String,
@@ -80,7 +84,7 @@ pub struct AggregateInput {
     #[serde(default)]
     pub filters: Vec<FilterInput>,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchTextInput {
     pub table: String,
@@ -93,7 +97,7 @@ pub struct SearchTextInput {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AggregateOperation {
     Count,
@@ -103,13 +107,13 @@ pub enum AggregateOperation {
     Sum,
     Avg,
 }
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMatchMode {
     Contains,
     WholeWord,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FilterInput {
     pub column: String,
@@ -120,7 +124,7 @@ pub struct FilterInput {
     #[serde(default)]
     pub case_sensitive: bool,
 }
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterOperation {
     Eq,
@@ -139,13 +143,13 @@ pub enum FilterOperation {
     Between,
     WholeWord,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OrderByInput {
     pub column: String,
     pub direction: OrderDirection,
 }
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderDirection {
     Asc,
@@ -232,32 +236,25 @@ pub async fn select(api: &ChatReadApi, input: SelectInput) -> Result<Value, rmcp
         .map_err(|_| read_error("public select failed"))?;
     Ok(query::page_json(page))
 }
-pub async fn fetch_row(api: &ChatReadApi, input: FetchRowInput) -> Result<Value, rmcp::ErrorData> {
-    let description = api
-        .describe_public_table(&input.table)
-        .ok_or_else(|| invalid_arguments("unknown table"))?;
-    let keys = description["primary_key"]
-        .as_array()
-        .ok_or_else(|| read_error("invalid catalog"))?;
-    if input.key.len() != keys.len()
-        || !keys
-            .iter()
-            .all(|key| key.as_str().is_some_and(|key| input.key.contains_key(key)))
-    {
-        return Err(invalid_arguments(
-            "key must contain exactly the full primary key",
-        ));
-    }
+pub fn validate_fetch_row(
+    catalog: &crate::features::chat_read_api::catalog::PublicCatalog,
+    input: &FetchRowInput,
+) -> anyhow::Result<query::SelectRequest> {
+    let description = catalog
+        .describe_table(&input.table)
+        .ok_or_else(|| anyhow::anyhow!("unknown table"))?;
+    validate_full_primary_key(&description, &input.key)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let request = query::SelectRequest {
-        table: input.table,
-        columns: input.columns,
+        table: input.table.clone(),
+        columns: input.columns.clone(),
         filters: input
             .key
-            .into_iter()
+            .iter()
             .map(|(column, value)| query::Filter {
-                column,
+                column: column.clone(),
                 op: query::FilterOp::Eq,
-                value: Some(value),
+                value: Some(value.clone()),
                 values: vec![],
                 case_sensitive: false,
             })
@@ -266,13 +263,41 @@ pub async fn fetch_row(api: &ChatReadApi, input: FetchRowInput) -> Result<Value,
         limit: Some(1),
         offset: 0,
     };
-    query::validate_select(api.catalog(), &request)
+    query::validate_select(catalog, &request)?;
+    Ok(request)
+}
+
+pub async fn fetch_row(api: &ChatReadApi, input: FetchRowInput) -> Result<Value, rmcp::ErrorData> {
+    let request = validate_fetch_row(api.catalog(), &input)
         .map_err(|err| invalid_arguments(err.to_string()))?;
     let page = api
         .select_public(request)
         .await
         .map_err(|_| read_error("public row lookup failed"))?;
-    Ok(json!({"row": page.rows.into_iter().next()}))
+    Ok(fetch_row_output(page.rows.into_iter().next()))
+}
+
+fn fetch_row_output(row: Option<Value>) -> Value {
+    json!({"row": row})
+}
+
+fn validate_full_primary_key(
+    description: &Value,
+    key: &BTreeMap<String, Value>,
+) -> anyhow::Result<()> {
+    let keys = description["primary_key"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid catalog"))?;
+    if key.len() != keys.len()
+        || !keys.iter().all(|primary_key| {
+            primary_key
+                .as_str()
+                .is_some_and(|name| key.contains_key(name))
+        })
+    {
+        anyhow::bail!("key must contain exactly the full primary key");
+    }
+    Ok(())
 }
 pub async fn count(api: &ChatReadApi, input: CountInput) -> Result<Value, rmcp::ErrorData> {
     let filters = filters(input.filters);
@@ -282,7 +307,11 @@ pub async fn count(api: &ChatReadApi, input: CountInput) -> Result<Value, rmcp::
         .count_public(input.table, filters)
         .await
         .map_err(|_| read_error("public count failed"))?;
-    Ok(json!({"count": count}))
+    Ok(count_output(count))
+}
+
+fn count_output(count: i64) -> Value {
+    json!({"count": count})
 }
 pub async fn aggregate(api: &ChatReadApi, input: AggregateInput) -> Result<Value, rmcp::ErrorData> {
     let request = query::AggregateRequest {
@@ -298,41 +327,80 @@ pub async fn aggregate(api: &ChatReadApi, input: AggregateInput) -> Result<Value
         .aggregate_public(request)
         .await
         .map_err(|_| read_error("public aggregate failed"))?;
-    Ok(json!({"rows": rows}))
+    Ok(aggregate_output(rows))
+}
+
+fn aggregate_output(rows: Vec<Value>) -> Value {
+    json!({"rows": rows})
 }
 pub async fn search_text(
     api: &ChatReadApi,
     input: SearchTextInput,
 ) -> Result<Value, rmcp::ErrorData> {
-    if input.query.trim().is_empty() {
-        return Err(invalid_arguments("query must not be empty"));
-    }
-    select(
-        api,
-        SelectInput {
-            table: input.table,
-            columns: input.columns,
-            filters: vec![FilterInput {
-                column: input.column,
-                op: match input.match_mode.unwrap_or(SearchMatchMode::Contains) {
-                    SearchMatchMode::Contains => FilterOperation::Contains,
-                    SearchMatchMode::WholeWord => FilterOperation::WholeWord,
-                },
-                value: Some(Value::String(input.query)),
-                values: vec![],
-                case_sensitive: input.case_sensitive.unwrap_or(false),
-            }],
-            order_by: vec![],
-            limit: input.limit,
-            cursor: input.cursor,
-        },
-    )
-    .await
+    let request = validate_search_text(api.catalog(), &input)
+        .map_err(|err| invalid_arguments(err.to_string()))?;
+    let page = api
+        .select_public(request)
+        .await
+        .map_err(|_| read_error("public text search failed"))?;
+    Ok(query::page_json(page))
+}
+
+pub fn validate_search_text(
+    catalog: &crate::features::chat_read_api::catalog::PublicCatalog,
+    input: &SearchTextInput,
+) -> anyhow::Result<query::SelectRequest> {
+    anyhow::ensure!(!input.query.trim().is_empty(), "query must not be empty");
+    let offset = query::decode_cursor(input.cursor.as_deref())
+        .map_err(|_| anyhow::anyhow!("invalid cursor"))?;
+    let op = match input.match_mode.as_ref() {
+        Some(SearchMatchMode::WholeWord) => query::FilterOp::WholeWord,
+        Some(SearchMatchMode::Contains) | None => query::FilterOp::Contains,
+    };
+    let request = query::SelectRequest {
+        table: input.table.clone(),
+        columns: input.columns.clone(),
+        filters: vec![query::Filter {
+            column: input.column.clone(),
+            op,
+            value: Some(Value::String(input.query.clone())),
+            values: vec![],
+            case_sensitive: input.case_sensitive.unwrap_or(false),
+        }],
+        order_by: vec![],
+        limit: input.limit,
+        offset,
+    };
+    query::validate_select(catalog, &request)?;
+    Ok(request)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_and_dynamic_db_outputs_keep_stable_shapes() {
+        let count = count_output(i64::MAX);
+        assert_eq!(count.as_object().unwrap().len(), 1);
+        assert!(count["count"].is_i64());
+        assert_eq!(count["count"].as_i64(), Some(i64::MAX));
+
+        let found = fetch_row_output(Some(json!({"id": 7, "nullable": null})));
+        assert_eq!(found.as_object().unwrap().len(), 1);
+        assert!(found["row"].is_object());
+        assert!(found["row"]["nullable"].is_null());
+        let missing = fetch_row_output(None);
+        assert_eq!(missing.as_object().unwrap().len(), 1);
+        assert!(missing["row"].is_null());
+
+        let aggregate = aggregate_output(vec![json!({"category": "visible", "count": 3})]);
+        assert_eq!(aggregate.as_object().unwrap().len(), 1);
+        assert!(aggregate["rows"].is_array());
+        assert!(aggregate["rows"][0]["category"].is_string());
+        assert!(aggregate["rows"][0]["count"].is_i64());
+    }
+
     #[test]
     fn select_rejects_unknown_fields() {
         assert!(
@@ -347,6 +415,119 @@ mod tests {
         assert!(
             serde_json::from_value::<FilterInput>(json!({"column":"text","op":"eq","bad":true}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn fetch_row_requires_exact_composite_primary_key() {
+        let description = json!({"primary_key": ["chat_id", "message_id"]});
+        let exact = BTreeMap::from([
+            ("chat_id".to_string(), json!(-1)),
+            ("message_id".to_string(), json!(2)),
+        ]);
+        assert!(validate_full_primary_key(&description, &exact).is_ok());
+
+        for key in [
+            BTreeMap::from([("chat_id".to_string(), json!(-1))]),
+            BTreeMap::from([
+                ("chat_id".to_string(), json!(-1)),
+                ("message_id".to_string(), json!(2)),
+                ("extra".to_string(), json!(3)),
+            ]),
+            BTreeMap::from([
+                ("chat_id".to_string(), json!(-1)),
+                ("wrong_id".to_string(), json!(2)),
+            ]),
+        ] {
+            assert!(validate_full_primary_key(&description, &key).is_err());
+        }
+    }
+
+    #[test]
+    fn fetch_row_preflight_uses_reviewed_catalog_and_full_composite_key() {
+        let scope = crate::features::chat_read_api::types::ChatReadScope::new(
+            "nedonews",
+            -1001932061163,
+            Some(-1001575496091),
+        )
+        .unwrap();
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/config/mcp_db_manifest.toml");
+        let catalog =
+            crate::features::chat_read_api::catalog::PublicCatalog::load(manifest, &scope).unwrap();
+        let input = FetchRowInput {
+            table: "telegram_messages".to_owned(),
+            key: BTreeMap::from([
+                ("chat_id".to_owned(), json!(-1001932061163_i64)),
+                ("message_id".to_owned(), json!(42_i64)),
+            ]),
+            columns: vec!["message_id".to_owned()],
+        };
+
+        let request = validate_fetch_row(&catalog, &input).unwrap();
+        assert_eq!(request.table, "telegram_messages");
+        assert_eq!(request.columns, ["message_id"]);
+        assert_eq!(request.limit, Some(1));
+        assert_eq!(request.filters.len(), 2);
+        assert_eq!(request.offset, 0);
+
+        let missing_key_part = FetchRowInput {
+            key: BTreeMap::from([("chat_id".to_owned(), json!(-1001932061163_i64))]),
+            ..input
+        };
+        assert!(validate_fetch_row(&catalog, &missing_key_part).is_err());
+    }
+
+    #[test]
+    fn search_text_preflight_validates_query_cursor_and_search_operator() {
+        let scope = crate::features::chat_read_api::types::ChatReadScope::new(
+            "nedonews",
+            -1001932061163,
+            Some(-1001575496091),
+        )
+        .unwrap();
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/config/mcp_db_manifest.toml");
+        let catalog =
+            crate::features::chat_read_api::catalog::PublicCatalog::load(manifest, &scope).unwrap();
+        let input = SearchTextInput {
+            table: "telegram_messages".to_owned(),
+            column: "text".to_owned(),
+            query: "hello 👨‍👩‍👧‍👦".to_owned(),
+            columns: vec!["message_id".to_owned()],
+            match_mode: Some(SearchMatchMode::WholeWord),
+            case_sensitive: Some(true),
+            limit: Some(10),
+            cursor: None,
+        };
+
+        let request = validate_search_text(&catalog, &input).unwrap();
+        assert_eq!(request.filters.len(), 1);
+        assert!(matches!(request.filters[0].op, query::FilterOp::WholeWord));
+        assert_eq!(request.filters[0].value, Some(json!("hello 👨‍👩‍👧‍👦")));
+        assert!(request.filters[0].case_sensitive);
+
+        let invalid_cursor = SearchTextInput {
+            cursor: Some("not-a-cursor".to_owned()),
+            ..input
+        };
+        assert!(validate_search_text(&catalog, &invalid_cursor).is_err());
+
+        let empty = SearchTextInput {
+            query: " \t\n".to_owned(),
+            cursor: None,
+            ..invalid_cursor
+        };
+        assert!(validate_search_text(&catalog, &empty).is_err());
+    }
+
+    #[test]
+    fn fetch_row_json_key_preserves_i64_values_beyond_javascript_safe_integer() {
+        let input: FetchRowInput = serde_json::from_str(
+            r#"{"table":"telegram_user_profiles","key":{"telegram_user_id":9007199254740993}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            input.key["telegram_user_id"].as_i64(),
+            Some(9_007_199_254_740_993_i64)
         );
     }
 }

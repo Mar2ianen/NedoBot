@@ -91,7 +91,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "db.read_text",
-        description = "Читает длинное text-поле reviewed view без потери окончания: нужен полный primary key из db.describe_table. Передавайте next_offset и revision для продолжения. Работает для сообщений, расшифровок и RAG-карточек; не принимает SQL и не открывает закрытые таблицы."
+        description = "Читает reviewed text или sanitised JSONB по частям: нужен полный primary key из db.describe_table. Передавайте next_offset и revision для продолжения. JSONB ограничен 1 MiB; чувствительные ключи редактируются. Не принимает SQL и не открывает закрытые таблицы."
     )]
     async fn read_text(
         &self,
@@ -146,7 +146,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.search_messages",
-        description = "Ищет сообщения публичного чата. В режиме hybrid объединяет русский/simple full-text, fuzzy pg_trgm и semantic similarity по EmbeddingGemma embeddings, если embeddings включены. Semantic ranking не использует затухание по возрасту сообщения; фильтры date_from/date_to применяются только если их явно передать."
+        description = "Ищет сообщения публичного чата по исходному тексту и успешно доставленной cleaned-транскрипции voice; в ответе транскрипция идёт отдельно от text и ограничена 4096 символами с многоточием при усечении. Полный текст доступен через voice.list_transcripts/db.read_text. В режиме hybrid объединяет русский/simple full-text, fuzzy pg_trgm и semantic similarity по EmbeddingGemma embeddings, если embeddings включены. Semantic ranking не использует затухание по возрасту сообщения; фильтры date_from/date_to применяются только если их явно передать."
     )]
     async fn search_messages(
         &self,
@@ -170,7 +170,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_media",
-        description = "Возвращает фотографию или небольшой документ из сообщения публичного чата. Поддерживаются только фото и документы размером не больше 5 MiB; видео, аудио и произвольные файлы не выдаются."
+        description = "Возвращает все поддерживаемые медиа из сообщения или его альбома публичного чата как MCP image/resource. Поддерживаются photo, document, video, audio, voice, sticker, animation, video_note и LivePhoto (клип и доступное фото); лимита числа вложений нет, каждое вложение ограничено 5 MiB, каждый запрос к Telegram — 15 секундами. Выполнение инструмента не ограничивается общим HTTP-дедлайном, поэтому большие альбомы могут обрабатываться дольше обычного."
     )]
     async fn get_media(
         &self,
@@ -181,7 +181,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.count_messages",
-        description = "Точно считает matching-сообщения публичного чата по тем же фильтрам, что и chat.search_messages. Используй для вопросов 'сколько сообщений', 'в скольких сообщениях' и явного количества написанных сообщений. Поле query можно опустить для structural count. Для точных типов используй has_photo, has_video, has_document, has_audio, has_voice, has_sticker или has_animation; has_media означает любое медиа. reply_to_message_id выбирает ответы на конкретное сообщение, has_reply фильтрует, является ли само сообщение reply; он не означает, что на сообщение кто-то ответил. include_forwards добавляет все пересылки к обычным сообщениям, is_forwarded фильтрует любую пересылку, а is_automatic_forward — только автоматическую пересылку. В результатах is_forwarded=true означает, что автор строки не обязательно является автором исходного текста; forwarded_from показывает источник, если он известен. Не используй как число событий, уникальных авторов или вхождений внутри сообщения."
+        description = "Точно считает matching-сообщения публичного чата по тем же фильтрам, что и chat.search_messages. Используй для вопросов 'сколько сообщений', 'в скольких сообщениях' и явного количества написанных сообщений. Поле query можно опустить для structural count. Для точных типов используй has_photo, has_video, has_document, has_audio, has_voice, has_sticker, has_animation, has_video_note или has_live_photo; has_media означает любой file-bearing тип из этого списка. reply_to_message_id выбирает ответы на конкретное сообщение, has_reply фильтрует, является ли само сообщение reply; он не означает, что на сообщение кто-то ответил. include_forwards добавляет все пересылки к обычным сообщениям, is_forwarded фильтрует любую пересылку, а is_automatic_forward — только автоматическую пересылку. В результатах is_forwarded=true означает, что автор строки не обязательно является автором исходного текста; forwarded_from показывает источник, если он известен. Не используй как число событий, уникальных авторов или вхождений внутри сообщения."
     )]
     async fn count_messages(
         &self,
@@ -218,7 +218,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_recent_messages",
-        description = "Возвращает последние сообщения публичного чата с typed-фильтрами."
+        description = "Возвращает последние сообщения публичного чата с typed-фильтрами. У успешно доставленных voice-сообщений поле transcription содержит cleaned-текст отдельно от исходного text, ограниченный 4096 символами с многоточием при усечении; полный текст доступен через voice.list_transcripts/db.read_text."
     )]
     async fn recent_messages(
         &self,
@@ -229,11 +229,11 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_message",
-        description = "Возвращает сообщение по его ID."
+        description = "Возвращает сообщение по его ID. Для RichMessage добавляет безопасную typed-проекцию дерева блоков; передавайте rich_message_offset и rich_message_limit для постраничного чтения (по умолчанию первые 20 блоков)."
     )]
     async fn get_message(
         &self,
-        Parameters(input): Parameters<chat::MessageIdInput>,
+        Parameters(input): Parameters<chat::GetMessageInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
         chat::get_message(&self.api, input).await.map(Json)
     }
@@ -251,7 +251,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_reply_thread",
-        description = "Возвращает JSON-ветку сообщения: root_message_id и упорядоченный массив thread. Каждый message содержит user_id, явное author_name, ссылку author_url, reply_to_message_id и message_url; для пересылок также is_forwarded и forwarded_from."
+        description = "Возвращает JSON-ветку сообщения: root_message_id и упорядоченный массив thread. Каждый message содержит user_id, via_bot_id, явное author_name, ссылку author_url, reply_to_message_id и message_url; для пересылок также is_forwarded и forwarded_from."
     )]
     async fn reply_thread(
         &self,
@@ -295,18 +295,18 @@ impl ChatMcpServer {
 
     #[tool(
         name = "notes.list_chat",
-        description = "Возвращает активные общие заметки публичного чата."
+        description = "Постранично возвращает активные общие заметки публичного чата. Передавайте next_cursor для продолжения; по умолчанию страница содержит 20 заметок, максимум 20."
     )]
     async fn list_chat_notes(
         &self,
-        Parameters(input): Parameters<semantic::EmptyInput>,
+        Parameters(input): Parameters<semantic::NotesListInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
         semantic::list_chat_notes(&self.api, input).await.map(Json)
     }
 
     #[tool(
         name = "notes.list_user",
-        description = "Возвращает активные заметки указанного участника публичного чата."
+        description = "Постранично возвращает активные заметки участника публичного чата. Передавайте next_cursor для продолжения; по умолчанию страница содержит 20 заметок, максимум 20."
     )]
     async fn list_user_notes(
         &self,
@@ -354,7 +354,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "voice.list_transcripts",
-        description = "Ищет расшифровки голосовых публичного чата по подстроке raw_transcript или message_id. limit/cursor позволяют листать выдачу. Длинные поля целиком доступны через db.read_text."
+        description = "Ищет расшифровки видимых сообщений публичного чата по подстроке raw_transcript или message_id. Pending/failed статусы возвращаются явно без transcript text; внутренние worker errors redacted. Удалённые, spam-hidden и сообщения без публичного отправителя исключены. limit/cursor листают выдачу; длинные поля целиком доступны через db.read_text."
     )]
     async fn list_voice_transcripts(
         &self,
@@ -412,9 +412,17 @@ impl ChatMcpServer {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
 
+    use anyhow::{Context, ensure};
+    use rmcp::{ServiceExt, model::CallToolRequestParams};
     use sqlx::postgres::PgPoolOptions;
+    use teloxide::Bot;
 
     use super::*;
     use crate::features::chat_read_api::{
@@ -481,6 +489,473 @@ mod tests {
             table: "not_reviewed".into(),
         }));
         assert!(matches!(result, Err(error) if error.message == "unknown table"));
+    }
+
+    #[ignore = "requires a migrated disposable PostgreSQL database"]
+    #[tokio::test]
+    async fn get_media_tool_keeps_hidden_and_foreign_files_out_of_mcp() -> anyhow::Result<()> {
+        let database_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL must point to the disposable local test database")?;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&database_url)
+            .await?;
+        let public_chat = -1001932061163_i64;
+        let foreign_chat = -1001999999999_i64;
+        let fixture_id = || (uuid::Uuid::new_v4().as_u128() % (i32::MAX as u128 - 1) + 1) as i32;
+        let visible_id = fixture_id();
+        let hidden_id = fixture_id();
+        let foreign_id = fixture_id();
+        let visible_file_id = format!("mcp-visible-{}", uuid::Uuid::new_v4().simple());
+        let hidden_file_id = format!("mcp-hidden-{}", uuid::Uuid::new_v4().simple());
+        let foreign_file_id = format!("mcp-foreign-{}", uuid::Uuid::new_v4().simple());
+        const ALBUM_PHOTO_COUNT: usize = 2048;
+        let album_group_id = format!("mcp-unbounded-album-{}", uuid::Uuid::new_v4().simple());
+        let mut album_message_ids = (0..ALBUM_PHOTO_COUNT)
+            .map(|_| fixture_id())
+            .collect::<Vec<_>>();
+        album_message_ids.sort_unstable();
+        let expected_bot_requests = 2 + ALBUM_PHOTO_COUNT * 2;
+
+        let scenario = tokio::time::timeout(Duration::from_secs(300), async {
+            sqlx::query(
+                "insert into telegram_messages (chat_id, message_id, has_photo, raw_json) values ($1, $2, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
+            )
+            .bind(public_chat)
+            .bind(visible_id)
+            .bind(&visible_file_id)
+            .execute(&pool)
+            .await?;
+            for message_id in &album_message_ids {
+                sqlx::query(
+                    "insert into telegram_messages (chat_id, message_id, sender_chat_id, has_photo, raw_json) values ($1, $2, $1, true, jsonb_build_object('media_group_id', $3, 'photo', jsonb_build_array(jsonb_build_object('file_id', 'album-photo-file', 'file_size', 5))))",
+                )
+                .bind(public_chat)
+                .bind(message_id)
+                .bind(&album_group_id)
+                .execute(&pool)
+                .await?;
+            }
+            sqlx::query(
+                "insert into telegram_messages (chat_id, message_id, has_photo, spam_marked_at, raw_json) values ($1, $2, true, now(), jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
+            )
+            .bind(public_chat)
+            .bind(hidden_id)
+            .bind(&hidden_file_id)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "insert into telegram_messages (chat_id, message_id, has_photo, raw_json) values ($1, $2, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
+            )
+            .bind(foreign_chat)
+            .bind(foreign_id)
+            .bind(&foreign_file_id)
+            .execute(&pool)
+            .await?;
+
+            let scope = ChatReadScope::new("nedonews", public_chat, Some(-1001575496091))?;
+            let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("config/mcp_db_manifest.toml");
+            let catalog = PublicCatalog::load(
+                manifest_path
+                    .to_str()
+                    .context("manifest path must be UTF-8")?,
+                &scope,
+            )?;
+            let api = Arc::new(ChatReadApi::new(pool.clone(), scope, catalog)?);
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?;
+            let fake_bot_api = std::thread::spawn(move || -> std::io::Result<usize> {
+                let mut request_count = 0;
+                for _ in 0..expected_bot_requests {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    let mut request = [0_u8; 4096];
+                    let _ = stream.read(&mut request)?;
+                    let is_get_file = request_count % 2 == 0;
+                    let body = if is_get_file {
+                        r#"{"ok":true,"result":{"file_id":"visible-file","file_unique_id":"visible-unique","file_size":5,"file_path":"photo.jpg"}}"#
+                    } else {
+                        "photo"
+                    };
+                    let content_type = if is_get_file {
+                        "application/json"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )?;
+                    request_count += 1;
+                }
+                Ok(request_count)
+            });
+
+            let media_config = media::TelegramMediaConfig::from_bot(
+                Bot::new("123:test")
+                    .set_api_url(format!("http://{address}/").parse()?),
+            );
+            let server = ChatMcpServer::new(api).with_telegram_media(Some(media_config));
+            let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+            let server_task = tokio::spawn(async move {
+                server.serve(server_transport).await?.waiting().await?;
+                anyhow::Ok(())
+            });
+            let mut client = ().serve(client_transport).await?;
+
+            let visible = client
+                .call_tool(
+                    CallToolRequestParams::new("chat.get_media")
+                        .with_arguments(serde_json::json!({"message_id": visible_id}).as_object().unwrap().clone()),
+                )
+                .await?;
+            anyhow::ensure!(
+                !visible.is_error.unwrap_or(false),
+                "visible media request failed: {:?}",
+                visible.content
+            );
+            anyhow::ensure!(visible.content.iter().any(|block| matches!(block, rmcp::model::ContentBlock::Image(_))));
+
+            let album = client
+                .call_tool(
+                    CallToolRequestParams::new("chat.get_media")
+                        .with_arguments(serde_json::json!({"message_id": album_message_ids[0]}).as_object().unwrap().clone()),
+                )
+                .await?;
+            anyhow::ensure!(!album.is_error.unwrap_or(false));
+            let album_json = serde_json::to_value(&album)?;
+            let album_blocks = album_json["content"].as_array().context("album tool result must contain MCP content blocks")?;
+            anyhow::ensure!(album_blocks.len() == ALBUM_PHOTO_COUNT * 2, "MCP returned {} album blocks, expected {}", album_blocks.len(), ALBUM_PHOTO_COUNT * 2);
+            anyhow::ensure!(album_blocks.iter().filter(|block| block["type"] == "image").count() == ALBUM_PHOTO_COUNT);
+            anyhow::ensure!(album_blocks.iter().filter(|block| block["type"] == "text").count() == ALBUM_PHOTO_COUNT);
+            anyhow::ensure!(album_blocks.len() % 2 == 0, "album label/image blocks must pair");
+            for (index, pair) in album_blocks.chunks(2).enumerate() {
+                anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
+                anyhow::ensure!(pair[0]["type"] == "text");
+                anyhow::ensure!(pair[0]["text"].as_str().is_some_and(|text| text.contains(&format!("сообщения {}", album_message_ids[index]))));
+                anyhow::ensure!(pair[1]["type"] == "image");
+                anyhow::ensure!(pair[1]["mimeType"] == "image/jpeg");
+                anyhow::ensure!(pair[1]["data"].as_str().is_some_and(|data| !data.is_empty()));
+            }
+
+            for inaccessible_id in [hidden_id, foreign_id] {
+                let result = client
+                    .call_tool(
+                        CallToolRequestParams::new("chat.get_media")
+                            .with_arguments(serde_json::json!({"message_id": inaccessible_id}).as_object().unwrap().clone()),
+                    )
+                    .await?;
+                anyhow::ensure!(result.is_error == Some(true));
+                let text = result.content.iter().filter_map(|block| block.as_text()).map(|text| text.text.as_str()).collect::<String>();
+                anyhow::ensure!(!text.contains(&hidden_file_id));
+                anyhow::ensure!(!text.contains(&foreign_file_id));
+            }
+
+            client.close().await?;
+            server_task.await??;
+            let bot_requests = fake_bot_api
+                .join()
+                .map_err(|_| anyhow::anyhow!("fake Bot API thread panicked"))??;
+            anyhow::ensure!(bot_requests == expected_bot_requests);
+            anyhow::Ok(())
+        })
+        .await;
+
+        let deleted = sqlx::query(
+            "delete from telegram_messages where ((chat_id, message_id) in (($1, $2), ($1, $3), ($4, $5))) or (chat_id = $1 and raw_json ->> 'media_group_id' = $6)",
+        )
+        .bind(public_chat)
+        .bind(visible_id)
+        .bind(hidden_id)
+        .bind(foreign_chat)
+        .bind(foreign_id)
+        .bind(&album_group_id)
+        .execute(&pool)
+        .await?;
+        anyhow::ensure!(deleted.rows_affected() == 3 + ALBUM_PHOTO_COUNT as u64);
+        pool.close().await;
+
+        scenario.context("MCP media visibility test exceeded 300 seconds")??;
+        Ok(())
+    }
+
+    #[ignore = "requires the migrated, read-only local production snapshot clone"]
+    #[tokio::test]
+    async fn public_snapshot_media_download_handles_concurrent_clients() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::Instant;
+
+        const CLIENTS: usize = 4;
+        const ITERATIONS: usize = 5;
+        const FAKE_API_REQUESTS: usize = CLIENTS * ITERATIONS * 2;
+        const PUBLIC_CHAT_ID: i64 = -1001932061163;
+
+        let database_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL must point to the read-only local production clone")?;
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&database_url)
+            .await?;
+        let (database, read_only): (String, String) = sqlx::query_as(
+            "select current_database(), current_setting('default_transaction_read_only')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        ensure!(
+            database == "nedobot_prod_mcp_audit_20261130",
+            "media load check must use the dedicated local production-data clone, got {database}"
+        );
+        ensure!(
+            read_only == "on",
+            "snapshot clone connection must be read-only"
+        );
+
+        let message_ids = sqlx::query_scalar::<_, i32>(
+            "select message_id from public.telegram_messages where chat_id = $1 and has_photo and raw_json ->> 'media_group_id' is null and jsonb_typeof(raw_json -> 'photo') = 'array' and not (raw_json ?| array['video', 'document', 'audio', 'voice', 'sticker', 'animation', 'video_note', 'live_photo']) and deleted_by_bot_at is null and spam_marked_at is null and (user_id is not null or sender_chat_id is not null) order by message_id desc limit $2",
+        )
+        .bind(PUBLIC_CHAT_ID)
+        .bind(CLIENTS as i64)
+        .fetch_all(&pool)
+        .await?;
+        ensure!(
+            message_ids.len() == CLIENTS,
+            "snapshot clone must have four visible standalone photo messages"
+        );
+
+        let scope = ChatReadScope::new("nedonews", PUBLIC_CHAT_ID, Some(-1001575496091))?;
+        let manifest_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/mcp_db_manifest.toml");
+        let catalog = PublicCatalog::load(
+            manifest_path
+                .to_str()
+                .context("manifest path must be UTF-8")?,
+            &scope,
+        )?;
+        let api = Arc::new(ChatReadApi::new(pool.clone(), scope, catalog)?);
+        let attachments = api.message_media(message_ids[0]).await?;
+        ensure!(
+            attachments.len() == 1 && attachments[0].media_kind == "photo",
+            "selected production message must resolve to one private photo attachment"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let active_requests = Arc::new(AtomicUsize::new(0));
+        let peak_active_requests = Arc::new(AtomicUsize::new(0));
+        let fake_bot_api = std::thread::spawn({
+            let active_requests = active_requests.clone();
+            let peak_active_requests = peak_active_requests.clone();
+            move || -> anyhow::Result<(usize, usize)> {
+                let mut handlers = Vec::with_capacity(FAKE_API_REQUESTS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while handlers.len() < FAKE_API_REQUESTS {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let active = active_requests.clone();
+                            let peak = peak_active_requests.clone();
+                            handlers.push(std::thread::spawn(move || -> std::io::Result<()> {
+                                let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(active_now, Ordering::SeqCst);
+                                let mut stream = stream;
+                                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                                let mut request = Vec::with_capacity(8192);
+                                let mut chunk = [0_u8; 4096];
+                                loop {
+                                    let length = stream.read(&mut chunk)?;
+                                    if length == 0 {
+                                        break;
+                                    }
+                                    request.extend_from_slice(&chunk[..length]);
+                                    let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                                        continue;
+                                    };
+                                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                                    let body_length = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            line.strip_prefix("content-length: ")
+                                                .or_else(|| line.strip_prefix("Content-Length: "))
+                                        })
+                                        .and_then(|value| value.parse::<usize>().ok())
+                                        .unwrap_or_default();
+                                    if request.len() >= header_end + 4 + body_length {
+                                        break;
+                                    }
+                                }
+                                let request = String::from_utf8_lossy(&request);
+                                let request_line = request.lines().next().unwrap_or_default();
+                                std::thread::sleep(Duration::from_millis(50));
+                                let (content_type, body) = if request_line
+                                    .split_whitespace()
+                                    .nth(1)
+                                    .and_then(|path| path.rsplit('/').next())
+                                    .is_some_and(|method| method.eq_ignore_ascii_case("getfile"))
+                                {
+                                    let requested_file_id = request
+                                        .split_once("\r\n\r\n")
+                                        .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+                                        .and_then(|body| body.get("file_id").and_then(Value::as_str).map(str::to_owned))
+                                        .unwrap_or_else(|| "snapshot-photo".to_owned());
+                                    (
+                                        "application/json",
+                                        serde_json::json!({"ok":true,"result":{"file_id":requested_file_id,"file_unique_id":"snapshot-photo-unique","file_size":5,"file_path":"photos/snapshot.jpg"}}).to_string(),
+                                    )
+                                } else if request_line.starts_with("GET /file/") {
+                                    ("image/jpeg", "photo".to_owned())
+                                } else {
+                                    active.fetch_sub(1, Ordering::SeqCst);
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "unexpected fake Bot API request",
+                                    ));
+                                };
+                                write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )?;
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            }));
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                for handler in handlers {
+                    handler
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("fake Bot API handler panicked"))??;
+                }
+                Ok((
+                    FAKE_API_REQUESTS,
+                    peak_active_requests.load(Ordering::SeqCst),
+                ))
+            }
+        });
+
+        let media_config = media::TelegramMediaConfig::from_bot(
+            Bot::new("123:test").set_api_url(format!("http://{address}/").parse()?),
+        );
+        let server = ChatMcpServer::new(api).with_telegram_media(Some(media_config));
+        let mut clients = Vec::with_capacity(CLIENTS);
+        let mut server_tasks = Vec::with_capacity(CLIENTS);
+        for _ in 0..CLIENTS {
+            let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+            let server = server.clone();
+            server_tasks.push(tokio::spawn(async move {
+                server.serve(server_transport).await?.waiting().await?;
+                anyhow::Ok(())
+            }));
+            clients.push(().serve(client_transport).await?);
+        }
+
+        async fn download_photo(
+            client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+            message_id: i32,
+        ) -> anyhow::Result<std::time::Duration> {
+            let started = Instant::now();
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("chat.get_media").with_arguments(
+                        serde_json::json!({"message_id": message_id})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                )
+                .await?;
+            ensure!(
+                !result.is_error.unwrap_or(false),
+                "snapshot media download returned MCP error: {:?}",
+                result.content
+            );
+            ensure!(
+                result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, rmcp::model::ContentBlock::Image(_))),
+                "snapshot photo must return an image block"
+            );
+            Ok(started.elapsed())
+        }
+
+        let workload_started = Instant::now();
+        let mut latencies = Vec::with_capacity(CLIENTS * ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let (a, b, c, d) = tokio::join!(
+                download_photo(&clients[0], message_ids[0]),
+                download_photo(&clients[1], message_ids[1]),
+                download_photo(&clients[2], message_ids[2]),
+                download_photo(&clients[3], message_ids[3]),
+            );
+            latencies.extend([a?, b?, c?, d?]);
+        }
+        for client in &mut clients {
+            client.close().await?;
+        }
+        for task in server_tasks {
+            task.await??;
+        }
+        let (request_count, peak_concurrency) = fake_bot_api
+            .join()
+            .map_err(|_| anyhow::anyhow!("fake Bot API thread panicked"))??;
+        ensure!(request_count == FAKE_API_REQUESTS);
+        ensure!(
+            peak_concurrency >= 2,
+            "concurrent media clients must overlap at the Bot API"
+        );
+        latencies.sort_unstable();
+        let percentile_ms = |percentile: usize| {
+            let index = latencies
+                .len()
+                .saturating_mul(percentile)
+                .div_ceil(100)
+                .saturating_sub(1);
+            latencies[index.min(latencies.len() - 1)].as_millis()
+        };
+        let elapsed = workload_started.elapsed();
+        println!(
+            "read-only snapshot media mixed load: clients={CLIENTS} iterations={ITERATIONS} downloads={} bot_api_requests={request_count} peak_bot_api_concurrency={peak_concurrency} elapsed_ms={} downloads_per_sec={:.1} p50_ms={} p95_ms={} p99_ms={} per_file_limit_bytes={}",
+            latencies.len(),
+            elapsed.as_millis(),
+            latencies.len() as f64 / elapsed.as_secs_f64(),
+            percentile_ms(50),
+            percentile_ms(95),
+            percentile_ms(99),
+            5 * 1024 * 1024
+        );
+        println!(
+            "read-only snapshot media request latencies (microseconds, sorted): {}",
+            latencies
+                .iter()
+                .map(|elapsed| elapsed.as_micros().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        pool.close().await;
+        Ok(())
     }
 
     #[test]

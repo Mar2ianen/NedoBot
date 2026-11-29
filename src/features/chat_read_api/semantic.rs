@@ -3,6 +3,10 @@
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 
+use super::query;
+
+pub const MAX_NOTE_PAGE_SIZE: i64 = 20;
+
 #[derive(Debug, Serialize, FromRow)]
 pub struct ResolvedUser {
     pub telegram_user_id: i64,
@@ -21,6 +25,13 @@ pub struct Note {
     pub note: String,
     pub created_by_user_id: i64,
     pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NotePage {
+    pub notes: Vec<Note>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
 }
 
 pub async fn resolve_users(
@@ -66,25 +77,76 @@ pub async fn resolve_users(
         .collect())
 }
 
-pub async fn chat_notes(pool: &PgPool, chat_id: i64) -> anyhow::Result<Vec<Note>> {
-    notes(pool, chat_id, None).await
+pub async fn chat_notes(
+    pool: &PgPool,
+    chat_id: i64,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<NotePage> {
+    notes(pool, chat_id, None, limit, offset).await
 }
-pub async fn user_notes(pool: &PgPool, chat_id: i64, user_id: i64) -> anyhow::Result<Vec<Note>> {
-    notes(pool, chat_id, Some(user_id)).await
+pub async fn user_notes(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<NotePage> {
+    notes(pool, chat_id, Some(user_id), limit, offset).await
 }
 
-async fn notes(pool: &PgPool, chat_id: i64, user_id: Option<i64>) -> anyhow::Result<Vec<Note>> {
+async fn notes(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: Option<i64>,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<NotePage> {
+    anyhow::ensure!(
+        (1..=MAX_NOTE_PAGE_SIZE).contains(&limit),
+        "note page limit must be between 1 and {MAX_NOTE_PAGE_SIZE}"
+    );
+    anyhow::ensure!(offset >= 0, "note page offset must not be negative");
     let sql = if user_id.is_some() {
-        "select id, note, created_by_user_id, created_at::text as created_at from mcp_public.telegram_user_notes where chat_id = $1 and telegram_user_id = $2 and status = 'active' order by created_at desc limit 20"
+        "select id, note, created_by_user_id, created_at::text as created_at from mcp_public.telegram_user_notes where chat_id = $1 and telegram_user_id = $2 and status = 'active' order by created_at desc, id desc limit $3 offset $4"
     } else {
-        "select id, note, created_by_user_id, created_at::text as created_at from mcp_public.telegram_chat_notes where chat_id = $1 and status = 'active' order by created_at desc limit 20"
+        "select id, note, created_by_user_id, created_at::text as created_at from mcp_public.telegram_chat_notes where chat_id = $1 and status = 'active' order by created_at desc, id desc limit $2 offset $3"
     };
-    let query = sqlx::query_as::<_, Note>(sql).bind(chat_id);
-    if let Some(user_id) = user_id {
-        Ok(query.bind(user_id).fetch_all(pool).await?)
+    let rows = if let Some(user_id) = user_id {
+        sqlx::query_as::<_, Note>(sql)
+            .bind(chat_id)
+            .bind(user_id)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
     } else {
-        Ok(query.fetch_all(pool).await?)
+        sqlx::query_as::<_, Note>(sql)
+            .bind(chat_id)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+    };
+    let has_more = rows.len() > limit as usize;
+    let mut notes = rows;
+    if has_more {
+        notes.pop();
     }
+    let next_cursor = if has_more {
+        Some(query::encode_cursor(
+            offset
+                .checked_add(notes.len() as i64)
+                .ok_or_else(|| anyhow::anyhow!("note page cursor overflow"))?,
+        ))
+    } else {
+        None
+    };
+    Ok(NotePage {
+        notes,
+        has_more,
+        next_cursor,
+    })
 }
 
 #[derive(FromRow)]

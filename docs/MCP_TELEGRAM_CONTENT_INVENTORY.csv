@@ -1,0 +1,137 @@
+family,variant,disposition,decision
+MessageKind,Giveaway,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GiveawayCompleted,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GiveawayCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GiveawayWinners,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,NewChatMembers,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,LeftChatMember,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,NewChatTitle,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,NewChatPhoto,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,DeleteChatPhoto,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GroupChatCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SupergroupChatCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChannelChatCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,MessageAutoDeleteTimerChanged,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,Pinned,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChatShared,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,UsersShared,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,Invoice,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuccessfulPayment,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,RefundedPayment,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ConnectedWebsite,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,WriteAccessAllowed,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PassportData,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,Dice,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ProximityAlertTriggered,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChatBoostAdded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChatBackground,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChecklistTasksDone,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChecklistTasksAdded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,CommunityChatAdded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,CommunityChatJoined,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,TonWalletTransfer,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PaidMessagesWaived,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,CommunityChatRemoved,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,DirectMessagePriceChanged,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ForumTopicCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ForumTopicEdited,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ForumTopicClosed,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ForumTopicReopened,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GeneralForumTopicHidden,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GeneralForumTopicUnhidden,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PaidMessagePriceChanged,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuggestedPostApproved,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuggestedPostApprovalFailed,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuggestedPostDeclined,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuggestedPostPaid,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,SuggestedPostRefunded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GiftInfo,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,UniqueGiftInfo,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChatOwnerLeft,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ChatOwnerChanged,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,ManagedBotCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PollOptionAdded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PollOptionDeleted,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,VideoChatScheduled,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,VideoChatStarted,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,VideoChatEnded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,VideoChatParticipantsInvited,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,WebAppData,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,Common,public_projected,Message payload remains in private raw_json; ordinary text and reviewed flags follow the public message projection.
+MessageKind,Empty,placeholder,Placeholder only; no separate public semantic projection.
+MessageKind,Unknown,private_raw_only,Unknown future content discriminators are retained verbatim in private raw_json; no public field or media behavior is inferred.
+MediaKind,Animation,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,Audio,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,Contact,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Document,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,PaidMedia,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Game,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Venue,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Location,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Photo,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,LivePhoto,composite_media_resources,LivePhoto returns available motion clip and largest still image as separate bounded resources.
+MediaKind,RichMessage,safe_paged_block_projection,Flattened readable text is projected/searchable; direct chat.get_message exposes a safe paged allowlist from a private scoped view while action targets user objects map coordinates thinking text file IDs and unknown payloads stay omitted.
+MediaKind,Widget,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Poll,safe_aggregate_projection,Public MCP exposes question/description/custom-emoji entities and aggregate options; poll and option file attachments use bounded retrieval while poll IDs quiz answers explanations and per-user data stay private.
+MediaKind,Checklist,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Sticker,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,Story,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+MediaKind,Text,text_searchable,Text is projected and searchable; ordinary text/caption entity type and UTF-16 offsets are exposed in separate telegram_text_entities and telegram_caption_entities arrays; custom emoji IDs are retained while URL targets and mentioned-user objects are omitted.
+MediaKind,Video,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,VideoNote,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,Voice,bounded_media_resource,Supported file metadata stays internal; bounded resource retrieval is available through chat.get_media.
+MediaKind,Migration,private_raw_only,No dedicated typed public projection or binary retrieval; payload remains private raw data.
+UpdateKind,Message,routed_ingest,Routed through managed public message ingress and persistence.
+UpdateKind,EditedMessage,routed_edit,Routed through edited-message persistence.
+UpdateKind,ChannelPost,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,EditedChannelPost,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,GuestMessage,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,BusinessConnection,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,BusinessMessage,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,EditedBusinessMessage,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,DeletedBusinessMessages,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,ManagedBot,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,Subscription,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,MessageReaction,routed_reaction_projection,Routed to dedicated reaction read models.
+UpdateKind,MessageReactionCount,routed_reaction_projection,Routed to dedicated reaction read models.
+UpdateKind,InlineQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,ChosenInlineResult,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,CallbackQuery,conditional_feature_route,Handled only when moderation feature route is enabled; callback payload is not public.
+UpdateKind,ShippingQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,PreCheckoutQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,PurchasedPaidMedia,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,Poll,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,PollAnswer,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,MyChatMember,routed_membership,Routed to membership handlers; only implemented event projection is public.
+UpdateKind,ChatMember,routed_membership,Routed to membership handlers; only implemented event projection is public.
+UpdateKind,ChatJoinRequest,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,ChatBoost,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,RemovedChatBoost,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,StoppedMessageGeneration,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,WidgetQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,SharedWidgetQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,Error,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+RichBlockKind,paragraph,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,heading,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,pre,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,footer,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,divider,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,mathematical_expression,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,anchor,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,list,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,blockquote,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,expandable_blockquote,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,pullquote,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,collage,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,slideshow,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,table,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,buttons,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,document,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,details,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,map,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,animation,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,audio,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,photo,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,video,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,voice_note,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
+RichBlockKind,thinking,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.

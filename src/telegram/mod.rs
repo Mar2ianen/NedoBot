@@ -25,3 +25,6 @@ pub(crate) mod url_targets;
 
 #[cfg(feature = "manual-moderation")]
 mod manual_sender_chat;
+
+#[cfg(test)]
+pub(crate) mod type_inventory_tests;

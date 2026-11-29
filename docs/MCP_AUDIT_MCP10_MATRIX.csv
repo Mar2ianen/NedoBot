@@ -1,0 +1,12 @@
+case_id,scope,target,scenario,status,task
+M1001,security,public tool and view catalog,manifest allowlist and invalid schema values,NOT_RUN,MCP-10
+M1002,security,nedobot_mcp_ro role,reviewed reads and denied private/base access or writes,NOT_RUN,MCP-10
+M1003,security,build_readonly_pool,read-only transaction and rejected write recovery,NOT_RUN,MCP-10
+M1004,security,chat and generic DB tools,cross-scope hostile records across lookup/search/joins/pages,NOT_RUN,MCP-10
+M1005,security,semantic notes and transcripts,cross-instance foreign row isolation,NOT_RUN,MCP-10
+M1006,security,chat.get_media,hidden and foreign media IDs never reach Telegram,NOT_RUN,MCP-10
+M1007,security,typed private Telegram payloads,private field and raw JSON redaction,NOT_RUN,MCP-10
+M1008,security,Streamable HTTP JSON-RPC,malformed nesting and 64 KiB body boundary,NOT_RUN,MCP-10
+M1009,security,local public production snapshot,read-only source and public projection fingerprints,NOT_RUN,MCP-10
+M1010,security,PostgreSQL resource recovery,pool saturation statement timeout and parallel reads,NOT_RUN,MCP-10
+M1011,security,youtube.get_subtitles,redirect and private-address egress isolation,NOT_RUN,MCP-10

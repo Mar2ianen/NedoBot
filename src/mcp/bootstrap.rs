@@ -1,9 +1,16 @@
 //! Shared safe construction for RMCP chat read-model transports.
 
-use std::{env, sync::Arc};
+use std::{
+    env,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::{Context, bail};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, postgres::PgConnectOptions, postgres::PgPoolOptions};
 
 use crate::{
     features::chat_read_api::{
@@ -23,6 +30,7 @@ pub const MANIFEST_PATH_ENV: &str = "MCP_MANIFEST";
 pub const INSTANCE_ID_ENV: &str = "MCP_INSTANCE_ID";
 pub const DISCUSSION_CHAT_ID_ENV: &str = "MCP_DISCUSSION_CHAT_ID";
 pub const SOURCE_CHANNEL_ID_ENV: &str = "MCP_SOURCE_CHANNEL_ID";
+static NEXT_READONLY_POOL_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// Required runtime configuration for the standalone RMCP stdio server.
 pub struct RmcpStdioConfig {
@@ -140,6 +148,13 @@ fn semantic_search_from_env() -> anyhow::Result<Option<SemanticSearchConfig>> {
 
 /// Builds a pool that rejects writes even when a tool implementation regresses.
 pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    let pool_id = NEXT_READONLY_POOL_ID.fetch_add(1, Ordering::Relaxed);
+    let connect_options = PgConnectOptions::from_str(database_url)
+        .context("MCP database URL is invalid")?
+        .application_name(&format!(
+            "nedobot-mcp-readonly-{}-{pool_id}",
+            std::process::id()
+        ));
     PgPoolOptions::new()
         .max_connections(2)
         .after_connect(|connection, _| {
@@ -159,7 +174,7 @@ pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
                 Ok(())
             })
         })
-        .connect(database_url)
+        .connect_with(connect_options)
         .await
         .context("MCP database connection failed")
 }
