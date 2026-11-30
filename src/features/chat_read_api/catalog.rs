@@ -424,6 +424,7 @@ nullable = false
     }
 
     #[test]
+    #[cfg(feature = "public-mcp")]
     fn list_tables_mcp_output_has_a_stable_nested_shape() {
         let (_file, catalog) = load_test_catalog();
         let output = crate::mcp::tools::catalog::ListTablesOutput {
@@ -448,6 +449,7 @@ nullable = false
     }
 
     #[test]
+    #[cfg(feature = "public-mcp")]
     fn describe_table_mcp_output_has_a_stable_column_contract() {
         let (_file, catalog) = load_test_catalog();
         let output = crate::mcp::tools::catalog::DescribeTableOutput {

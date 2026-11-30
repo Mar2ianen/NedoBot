@@ -5570,7 +5570,7 @@ async fn disposable_mcp_sensitive_structured_content_stays_private() -> Result<(
                             bail!("unrecognized future content must use MessageKind::Unknown");
                         };
                         ensure!(
-                            raw.get("future_content_kind") == Some(payload),
+                            raw.content().get("future_content_kind") == Some(payload),
                             "future content-kind payload must survive typed deserialization"
                         );
                     } else {
@@ -6632,7 +6632,7 @@ async fn disposable_unknown_message_kind_ingests_and_stays_private() -> Result<(
                 bail!("unknown content discriminator must use MessageKind::Unknown");
             };
             ensure!(
-                raw["future_content_kind"]["private_marker"] == marker,
+                raw.content()["future_content_kind"]["private_marker"] == marker,
                 "unknown content payload must survive deserialization"
             );
             let outcome = tg_ai_bot_teloxide::features::ingest::ingest_message(

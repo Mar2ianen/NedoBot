@@ -15,13 +15,11 @@ serde = { version = "1", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.9.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-teloxide = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "76591fdf626974fac492f1f8eb411b3e4f4d7601", default-features = false, features = ["rich-text"] }
+teloxide = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "221227ad1544ecc9acfe063b92e8fdb808f7cef8", default-features = false, features = ["rich-text"] }
 tg_ai_bot_teloxide = { path = "..", default-features = false, features = ["emoji", "mcp-http-fuzz"] }
 nedobot-qr = { path = "../crates/nedobot-qr" }
-teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "c1e00f5", default-features = false }
+teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "ebbbe5d", default-features = false }
 
-[patch."https://github.com/Mar2ianen/teloxide-fork"]
-teloxide-core = { path = "../vendor/teloxide-core" }
 
 [[bin]]
 name = "stored_message"
