@@ -181,7 +181,19 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
           TEST_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test_b
-        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp -- --ignored
+          RUST_MIN_STACK: "8388608"
+        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp -- --ignored --skip bounded_public_snapshot_mcp_reads_report_latency_percentiles
+
+      - name: Run bounded public snapshot RMCP workload
+        env:
+          TEST_PRODUCTION_SNAPSHOT_URL: ${{ secrets.TEST_PRODUCTION_SNAPSHOT_URL }}
+          RUST_MIN_STACK: "8388608"
+        run: |
+          if [ -z "${TEST_PRODUCTION_SNAPSHOT_URL:-}" ]; then
+            echo "Skipping production-snapshot workload: TEST_PRODUCTION_SNAPSHOT_URL is not configured"
+            exit 0
+          fi
+          TEST_DATABASE_URL="$TEST_PRODUCTION_SNAPSHOT_URL" python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp bounded_public_snapshot_mcp_reads_report_latency_percentiles -- --ignored --exact
 
       - name: Run manual moderation PostgreSQL integration tests
         env:
