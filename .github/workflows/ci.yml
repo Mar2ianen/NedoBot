@@ -182,18 +182,26 @@ jobs:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
           TEST_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test_b
           RUST_MIN_STACK: "8388608"
-        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp -- --ignored --skip bounded_public_snapshot_mcp_reads_report_latency_percentiles
+        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp -- --ignored --skip public_snapshot_ --skip bounded_public_snapshot_ --skip local_production_ --skip independent_community_databases --test-threads=1
 
-      - name: Run bounded public snapshot RMCP workload
+      - name: Run independent two-database RMCP integration test
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          TEST_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test_b
+          RUST_MIN_STACK: "8388608"
+        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp independent_community_databases_generate_manifests_and_start_isolated_mcp_servers -- --ignored --exact --test-threads=1
+
+      - name: Run public snapshot RMCP integration tests
         env:
           TEST_PRODUCTION_SNAPSHOT_URL: ${{ secrets.TEST_PRODUCTION_SNAPSHOT_URL }}
           RUST_MIN_STACK: "8388608"
         run: |
           if [ -z "${TEST_PRODUCTION_SNAPSHOT_URL:-}" ]; then
-            echo "Skipping production-snapshot workload: TEST_PRODUCTION_SNAPSHOT_URL is not configured"
+            echo "Skipping production-snapshot RMCP tests: TEST_PRODUCTION_SNAPSHOT_URL is not configured"
             exit 0
           fi
-          TEST_DATABASE_URL="$TEST_PRODUCTION_SNAPSHOT_URL" python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp bounded_public_snapshot_mcp_reads_report_latency_percentiles -- --ignored --exact
+          TEST_DATABASE_URL="$TEST_PRODUCTION_SNAPSHOT_URL" python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp public_snapshot_ -- --ignored --test-threads=1
+          TEST_DATABASE_URL="$TEST_PRODUCTION_SNAPSHOT_URL" python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp local_production_ -- --ignored --test-threads=1
 
       - name: Run manual moderation PostgreSQL integration tests
         env:
