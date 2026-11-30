@@ -5042,16 +5042,27 @@ async fn disposable_mcp_rich_message_suppresses_legacy_entity_coordinates() -> R
             "message_id":rich_id,
             "date":1_700_000_000,
             "chat":{"id":chat_id,"type":"supergroup"},
-            "text":"Rich",
-            "caption":"Rich",
-            "entities": [{"type":"bold","offset":0,"length":4}],
-            "caption_entities": [{"type":"italic","offset":1,"length":3}],
             "rich_message": {"blocks":[
                 {"type":"paragraph","text":{"type":"bold","text":"Rich block"}},
                 {"type":"photo","photo":[{"file_id":"fixture-rich-photo-file-id","file_unique_id":"fixture-rich-photo-unique-id","width":1,"height":1}]},
                 {"type":"future_block","private_payload":"fixture-future-rich-payload"}
             ]}
         });
+        let invalid_rich_with_legacy_entities = json!({
+            "message_id":rich_id,
+            "date":1_700_000_000,
+            "chat":{"id":chat_id,"type":"supergroup"},
+            "text":"Rich",
+            "entities": [{"type":"bold","offset":0,"length":4}],
+            "rich_message":rich_raw["rich_message"].clone()
+        });
+        ensure!(
+            tg_ai_bot_teloxide::telegram::entities::deserialize_stored_message(
+                invalid_rich_with_legacy_entities
+            )
+            .is_err(),
+            "legacy text entity coordinates must not coexist with a RichMessage discriminator"
+        );
         let typed_rich = tg_ai_bot_teloxide::telegram::entities::deserialize_stored_message(
             rich_raw.clone(),
         )?;
