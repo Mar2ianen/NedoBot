@@ -526,16 +526,14 @@ mod tests {
             .bind(&visible_file_id)
             .execute(&pool)
             .await?;
-            for message_id in &album_message_ids {
-                sqlx::query(
-                    "insert into telegram_messages (chat_id, message_id, sender_chat_id, has_photo, raw_json) values ($1, $2, $1, true, jsonb_build_object('media_group_id', $3, 'photo', jsonb_build_array(jsonb_build_object('file_id', 'album-photo-file', 'file_size', 5))))",
-                )
-                .bind(public_chat)
-                .bind(message_id)
-                .bind(&album_group_id)
-                .execute(&pool)
-                .await?;
-            }
+            sqlx::query(
+                "insert into telegram_messages (chat_id, message_id, sender_chat_id, has_photo, raw_json) select $1, album.message_id, $1, true, jsonb_build_object('media_group_id', $3, 'photo', jsonb_build_array(jsonb_build_object('file_id', 'album-photo-file', 'file_size', 5))) from unnest($2::integer[]) as album(message_id)",
+            )
+            .bind(public_chat)
+            .bind(&album_message_ids)
+            .bind(&album_group_id)
+            .execute(&pool)
+            .await?;
             sqlx::query(
                 "insert into telegram_messages (chat_id, message_id, has_photo, spam_marked_at, raw_json) values ($1, $2, true, now(), jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
             )
