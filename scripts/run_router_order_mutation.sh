@@ -6,7 +6,8 @@ set -eu
 # the smallest semantic mutation directly: swap the command and message
 # branches. The production router characterization test must fail on it.
 file=src/telegram/router/commands.rs
-backup=target/router-commands.rs.bak
+run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+backup="target/router-commands-${run_id}.rs.bak"
 
 if ! git diff --quiet -- "$file" || ! git diff --cached --quiet -- "$file"; then
     echo "refusing to mutate a dirty $file" >&2
@@ -41,7 +42,7 @@ if swapped == source:
 path.write_text(swapped, encoding="utf-8")
 PY
 
-log=target/router-order-mutation.log
+log="target/router-order-mutation-${run_id}.log"
 if cargo test --lib \
     telegram::router::tests::actual_router_builder_prefers_command_and_falls_back_for_unknown_command \
     --locked -- --exact >"$log" 2>&1; then

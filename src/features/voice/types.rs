@@ -123,6 +123,39 @@ impl VoiceMedia {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AsrSegment {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AsrTranscript {
+    pub provider: String,
+    pub model: String,
+    pub request_id: Option<String>,
+    pub text: String,
+    pub segments: Vec<AsrSegment>,
+    pub raw_json: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptChapter {
+    pub title: String,
+    pub start_sec: f32,
+    pub end_sec: Option<f32>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CleanTranscript {
+    pub mode: TranscriptRenderMode,
+    pub text: String,
+    pub chapters: Vec<TranscriptChapter>,
+    pub short_summary: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,37 +198,4 @@ mod tests {
         assert_eq!(media.mime_type.as_deref(), Some(VIDEO_NOTE_MIME_TYPE));
         assert_eq!(media.duration_sec, Some(60));
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AsrSegment {
-    pub start_sec: f32,
-    pub end_sec: f32,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AsrTranscript {
-    pub provider: String,
-    pub model: String,
-    pub request_id: Option<String>,
-    pub text: String,
-    pub segments: Vec<AsrSegment>,
-    pub raw_json: serde_json::Value,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TranscriptChapter {
-    pub title: String,
-    pub start_sec: f32,
-    pub end_sec: Option<f32>,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CleanTranscript {
-    pub mode: TranscriptRenderMode,
-    pub text: String,
-    pub chapters: Vec<TranscriptChapter>,
-    pub short_summary: Option<String>,
 }

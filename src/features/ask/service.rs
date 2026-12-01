@@ -537,6 +537,35 @@ fn validate_literal_destinations(
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct AskServiceError {
+    pub kind: AskFailureKind,
+    pub ask_run_id: Option<i64>,
+    source: anyhow::Error,
+}
+
+impl AskServiceError {
+    fn new(kind: AskFailureKind, source: anyhow::Error, ask_run_id: Option<i64>) -> Self {
+        Self {
+            kind,
+            ask_run_id,
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for AskServiceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for AskServiceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,34 +620,5 @@ mod tests {
                 "tg://resolve?domain=test".to_owned(),
             ]
         );
-    }
-}
-
-#[derive(Debug)]
-pub struct AskServiceError {
-    pub kind: AskFailureKind,
-    pub ask_run_id: Option<i64>,
-    source: anyhow::Error,
-}
-
-impl AskServiceError {
-    fn new(kind: AskFailureKind, source: anyhow::Error, ask_run_id: Option<i64>) -> Self {
-        Self {
-            kind,
-            ask_run_id,
-            source,
-        }
-    }
-}
-
-impl std::fmt::Display for AskServiceError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.source.fmt(formatter)
-    }
-}
-
-impl std::error::Error for AskServiceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
     }
 }

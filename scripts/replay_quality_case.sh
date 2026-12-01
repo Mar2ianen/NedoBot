@@ -125,7 +125,7 @@ case "$case_id" in
     media-writer-boundary)
         test_target_flag=--lib
         test_target=
-        test_filter=mcp::tools::media::tests::bounded_media_writer_accepts_exact_limit_and_rejects_partial_overflow
+        test_filter=mcp::tools::media::tests::bounded_media_writer_enforces_the_five_mib_boundary
         ;;
     *)
         echo "unknown quality case: $case_id" >&2

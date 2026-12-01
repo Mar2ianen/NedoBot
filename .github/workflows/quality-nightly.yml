@@ -51,11 +51,17 @@ jobs:
           cargo +nightly fuzz run qr_image -- -max_total_time=30 -max_len=262144 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run url_parse -- -max_total_time=30 -max_len=16384 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run emoji_analysis -- -max_total_time=30 -max_len=1048576 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_jsonrpc -- -max_total_time=30 -max_len=131072 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_tool_args -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_db_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_chat_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_semantic_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run mcp_http -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
 
       - name: Install pinned mutation tool
         run: cargo install cargo-mutants --version 27.1.0 --locked
 
-      - name: Run bounded URL, scope, error, worker, emoji and router mutation checks
+      - name: Run bounded URL, scope, response-budget, media, entity and router mutation checks
         env:
           CARGO_BUILD_JOBS: "1"
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -70,7 +76,9 @@ jobs:
           path: |
             target/quality/executed-tests.tsv
             target/mutants/**/*.txt
-            target/router-order-mutation.log
+            target/mutants/**/*.json
+            target/mutants/mcp-table-allowlist-semantic-*.log
+            target/router-order-mutation-*.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -141,7 +149,7 @@ jobs:
           TEST_PRIVATE_HISTORY_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_corpus_b
         run: |
           printf '%s\t%s\n' "$GITHUB_SHA" 'two-instance-mcp-isolation' >> target/quality/postgres-executed-tests.tsv
-          python3 scripts/run_cargo_test_checked.py cargo test --test chat_db_mcp independent_community_databases_generate_manifests_and_start_isolated_mcp_servers --locked -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --test chat_db_mcp isolation::independent_community_databases_generate_manifests_and_start_isolated_mcp_servers --locked -- --ignored --exact
           printf '%s\t%s\n' "$GITHUB_SHA" 'two-database-synthetic-url-history' >> target/quality/postgres-executed-tests.tsv
           python3 scripts/run_cargo_test_checked.py cargo test --test private_url_history two_synthetic_databases_extract_only_their_scoped_messages_and_qr_hashes --locked -- --ignored --exact
       - name: Upload stateful target execution manifest

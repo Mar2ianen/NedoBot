@@ -6,7 +6,7 @@ use sqlx::types::chrono::{DateTime, Utc};
 
 use crate::features::chat_read_api::{
     ChatReadApi,
-    service::MAX_SEARCH_OFFSET,
+    service::{MAX_RESULT_LIMIT, MAX_SEARCH_OFFSET},
     types::{MessageMatch, MessageSearchRequest, MessageSort, RecentMessagesRequest},
 };
 
@@ -17,8 +17,10 @@ const DEFAULT_RECENT_LIMIT: i64 = 20;
 const DEFAULT_CONTEXT_WINDOW: i64 = 3;
 const MAX_BATCH_QUERIES: usize = 6;
 const MAX_BATCH_LIMIT: i64 = 5;
+const MAX_RICH_MESSAGE_LIMIT: i64 =
+    crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS as i64;
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchMode {
     Hybrid,
@@ -40,7 +42,7 @@ impl From<MatchMode> for MessageMatch {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {
     Relevance,
@@ -58,7 +60,7 @@ impl From<Sort> for MessageSort {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchMessagesInput {
     pub query: String,
@@ -80,6 +82,8 @@ pub struct SearchMessagesInput {
     pub has_voice: Option<bool>,
     pub has_sticker: Option<bool>,
     pub has_animation: Option<bool>,
+    pub has_video_note: Option<bool>,
+    pub has_live_photo: Option<bool>,
     pub match_mode: Option<MatchMode>,
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
@@ -88,7 +92,7 @@ pub struct SearchMessagesInput {
     pub include_forwards: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchMessagesBatchInput {
     pub queries: Vec<String>,
@@ -109,6 +113,8 @@ pub struct SearchMessagesBatchInput {
     pub has_voice: Option<bool>,
     pub has_sticker: Option<bool>,
     pub has_animation: Option<bool>,
+    pub has_video_note: Option<bool>,
+    pub has_live_photo: Option<bool>,
     pub match_mode: Option<MatchMode>,
     pub sort: Option<Sort>,
     pub limit_per_query: Option<i64>,
@@ -117,7 +123,7 @@ pub struct SearchMessagesBatchInput {
     pub include_forwards: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CountMessagesInput {
     /// Optional text predicate. Omit it to count all messages matching the
@@ -141,12 +147,14 @@ pub struct CountMessagesInput {
     pub has_voice: Option<bool>,
     pub has_sticker: Option<bool>,
     pub has_animation: Option<bool>,
+    pub has_video_note: Option<bool>,
+    pub has_live_photo: Option<bool>,
     pub match_mode: Option<MatchMode>,
     #[serde(default)]
     pub include_forwards: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecentMessagesInput {
     pub user_id: Option<i64>,
@@ -166,19 +174,31 @@ pub struct RecentMessagesInput {
     pub has_voice: Option<bool>,
     pub has_sticker: Option<bool>,
     pub has_animation: Option<bool>,
+    pub has_video_note: Option<bool>,
+    pub has_live_photo: Option<bool>,
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
     #[serde(default)]
     pub include_forwards: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageIdInput {
     pub message_id: i32,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetMessageInput {
+    pub message_id: i32,
+    /// Zero-based offset into a RichMessage's top-level blocks.
+    pub rich_message_offset: Option<i64>,
+    /// Number of RichMessage blocks to return, between 1 and 20.
+    pub rich_message_limit: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageContextInput {
     pub message_id: i32,
@@ -186,7 +206,7 @@ pub struct MessageContextInput {
     pub after: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserInteractionsInput {
     pub first_user_id: i64,
@@ -194,7 +214,7 @@ pub struct UserInteractionsInput {
     pub limit: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserProfileInput {
     pub telegram_user_id: i64,
@@ -269,9 +289,11 @@ fn search_request(input: SearchMessagesInput) -> Result<MessageSearchRequest, rm
         has_voice: input.has_voice,
         has_sticker: input.has_sticker,
         has_animation: input.has_animation,
+        has_video_note: input.has_video_note,
+        has_live_photo: input.has_live_photo,
         match_mode: input.match_mode.unwrap_or(MatchMode::Hybrid).into(),
         sort: input.sort.unwrap_or(Sort::Relevance).into(),
-        limit: input.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+        limit: search_limit(input.limit),
         offset,
         include_forwards: input.include_forwards,
     })
@@ -283,6 +305,12 @@ fn parse_offset(value: Option<i64>) -> Result<i64, rmcp::ErrorData> {
         return Err(invalid_arguments("offset must be between 0 and 10000"));
     }
     Ok(offset)
+}
+
+fn search_limit(value: Option<i64>) -> i64 {
+    value
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_RESULT_LIMIT)
 }
 
 pub async fn search_messages(
@@ -327,6 +355,8 @@ fn count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp
         has_voice: input.has_voice,
         has_sticker: input.has_sticker,
         has_animation: input.has_animation,
+        has_video_note: input.has_video_note,
+        has_live_photo: input.has_live_photo,
         match_mode: input.match_mode.unwrap_or(MatchMode::Hybrid).into(),
         sort: MessageSort::Relevance,
         limit: 1,
@@ -335,10 +365,7 @@ fn count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp
     })
 }
 
-pub async fn count_word_occurrences(
-    api: &ChatReadApi,
-    input: CountMessagesInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+fn word_count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
     let mut request = count_request(input)?;
     if request.query.trim().is_empty() {
         return Err(invalid_arguments(
@@ -346,6 +373,14 @@ pub async fn count_word_occurrences(
         ));
     }
     request.match_mode = MessageMatch::WholeWord;
+    Ok(request)
+}
+
+pub async fn count_word_occurrences(
+    api: &ChatReadApi,
+    input: CountMessagesInput,
+) -> Result<serde_json::Value, rmcp::ErrorData> {
+    let request = word_count_request(input)?;
     let (messages, occurrences) = api
         .count_word_occurrences(&request)
         .await
@@ -359,40 +394,35 @@ pub async fn search_messages_batch(
     api: &ChatReadApi,
     input: SearchMessagesBatchInput,
 ) -> Result<serde_json::Value, rmcp::ErrorData> {
-    let queries = normalize_batch_queries(input.queries)?;
-    let date_from = parse_timestamp(input.date_from, DateBoundary::Start)?;
-    let date_to = parse_timestamp(input.date_to, DateBoundary::End)?;
-    let limit = input
-        .limit_per_query
-        .unwrap_or(DEFAULT_SEARCH_LIMIT)
-        .clamp(1, MAX_BATCH_LIMIT);
-    let offset = parse_offset(input.offset)?;
+    let plan = batch_search_plan(input)?;
     let mut results = Vec::new();
-    for query in queries {
+    for query in plan.queries {
         let messages = api
             .search_messages(&MessageSearchRequest {
                 query: query.clone(),
-                user_id: input.user_id,
-                date_from,
-                date_to,
+                user_id: plan.user_id,
+                date_from: plan.date_from,
+                date_to: plan.date_to,
                 reply_to_message_id: None,
-                is_automatic_forward: input.is_automatic_forward,
-                is_forwarded: input.is_forwarded,
-                has_reply: input.has_reply,
-                has_links: input.has_links,
-                has_media: input.has_media,
-                has_photo: input.has_photo,
-                has_video: input.has_video,
-                has_document: input.has_document,
-                has_audio: input.has_audio,
-                has_voice: input.has_voice,
-                has_sticker: input.has_sticker,
-                has_animation: input.has_animation,
-                match_mode: input.match_mode.clone().unwrap_or(MatchMode::Hybrid).into(),
-                sort: input.sort.clone().unwrap_or(Sort::Relevance).into(),
-                limit,
-                offset,
-                include_forwards: input.include_forwards,
+                is_automatic_forward: plan.is_automatic_forward,
+                is_forwarded: plan.is_forwarded,
+                has_reply: plan.has_reply,
+                has_links: plan.has_links,
+                has_media: plan.has_media,
+                has_photo: plan.has_photo,
+                has_video: plan.has_video,
+                has_document: plan.has_document,
+                has_audio: plan.has_audio,
+                has_voice: plan.has_voice,
+                has_sticker: plan.has_sticker,
+                has_animation: plan.has_animation,
+                has_video_note: plan.has_video_note,
+                has_live_photo: plan.has_live_photo,
+                match_mode: plan.match_mode.clone(),
+                sort: plan.sort.clone(),
+                limit: plan.limit,
+                offset: plan.offset,
+                include_forwards: plan.include_forwards,
             })
             .await
             .map_err(|_| read_error("chat batch search failed"))?;
@@ -407,6 +437,60 @@ pub async fn search_messages_batch(
         });
     }
     Ok(serde_json::json!({"results": results}))
+}
+
+struct BatchSearchPlan {
+    queries: Vec<String>,
+    user_id: Option<i64>,
+    date_from: Option<DateTime<Utc>>,
+    date_to: Option<DateTime<Utc>>,
+    is_automatic_forward: Option<bool>,
+    is_forwarded: Option<bool>,
+    has_reply: Option<bool>,
+    has_links: Option<bool>,
+    has_media: Option<bool>,
+    has_photo: Option<bool>,
+    has_video: Option<bool>,
+    has_document: Option<bool>,
+    has_audio: Option<bool>,
+    has_voice: Option<bool>,
+    has_sticker: Option<bool>,
+    has_animation: Option<bool>,
+    has_video_note: Option<bool>,
+    has_live_photo: Option<bool>,
+    match_mode: MessageMatch,
+    sort: MessageSort,
+    limit: i64,
+    offset: i64,
+    include_forwards: bool,
+}
+
+fn batch_search_plan(input: SearchMessagesBatchInput) -> Result<BatchSearchPlan, rmcp::ErrorData> {
+    Ok(BatchSearchPlan {
+        queries: normalize_batch_queries(input.queries)?,
+        user_id: input.user_id,
+        date_from: parse_timestamp(input.date_from, DateBoundary::Start)?,
+        date_to: parse_timestamp(input.date_to, DateBoundary::End)?,
+        is_automatic_forward: input.is_automatic_forward,
+        is_forwarded: input.is_forwarded,
+        has_reply: input.has_reply,
+        has_links: input.has_links,
+        has_media: input.has_media,
+        has_photo: input.has_photo,
+        has_video: input.has_video,
+        has_document: input.has_document,
+        has_audio: input.has_audio,
+        has_voice: input.has_voice,
+        has_sticker: input.has_sticker,
+        has_animation: input.has_animation,
+        has_video_note: input.has_video_note,
+        has_live_photo: input.has_live_photo,
+        match_mode: input.match_mode.unwrap_or(MatchMode::Hybrid).into(),
+        sort: input.sort.unwrap_or(Sort::Relevance).into(),
+        limit: batch_search_limit(input.limit_per_query),
+        offset: parse_offset(input.offset)?,
+        include_forwards: input.include_forwards,
+    })
 }
 
 fn normalize_batch_queries(queries: Vec<String>) -> Result<Vec<String>, rmcp::ErrorData> {
@@ -434,46 +518,96 @@ fn normalize_batch_queries(queries: Vec<String>) -> Result<Vec<String>, rmcp::Er
     Ok(normalized)
 }
 
+fn batch_search_limit(value: Option<i64>) -> i64 {
+    value
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_BATCH_LIMIT)
+}
+
 pub async fn recent_messages(
     api: &ChatReadApi,
     input: RecentMessagesInput,
 ) -> Result<serde_json::Value, rmcp::ErrorData> {
+    let request = recent_request(input)?;
     let messages = api
-        .recent_messages(&RecentMessagesRequest {
-            user_id: input.user_id,
-            date_from: parse_timestamp(input.date_from, DateBoundary::Start)?,
-            date_to: parse_timestamp(input.date_to, DateBoundary::End)?,
-            is_automatic_forward: input.is_automatic_forward,
-            is_forwarded: input.is_forwarded,
-            has_reply: input.has_reply,
-            has_links: input.has_links,
-            has_media: input.has_media,
-            has_photo: input.has_photo,
-            has_video: input.has_video,
-            has_document: input.has_document,
-            has_audio: input.has_audio,
-            has_voice: input.has_voice,
-            has_sticker: input.has_sticker,
-            has_animation: input.has_animation,
-            limit: input.limit.unwrap_or(DEFAULT_RECENT_LIMIT),
-            sort: input.sort.unwrap_or(Sort::Newest).into(),
-            include_forwards: input.include_forwards,
-        })
+        .recent_messages(&request)
         .await
         .map_err(|_| read_error("recent message lookup failed"))?;
     messages_output("messages", messages)
 }
 
+fn recent_limit(value: Option<i64>) -> i64 {
+    value
+        .unwrap_or(DEFAULT_RECENT_LIMIT)
+        .clamp(1, MAX_RESULT_LIMIT)
+}
+
+fn recent_request(input: RecentMessagesInput) -> Result<RecentMessagesRequest, rmcp::ErrorData> {
+    Ok(RecentMessagesRequest {
+        user_id: input.user_id,
+        date_from: parse_timestamp(input.date_from, DateBoundary::Start)?,
+        date_to: parse_timestamp(input.date_to, DateBoundary::End)?,
+        is_automatic_forward: input.is_automatic_forward,
+        is_forwarded: input.is_forwarded,
+        has_reply: input.has_reply,
+        has_links: input.has_links,
+        has_media: input.has_media,
+        has_photo: input.has_photo,
+        has_video: input.has_video,
+        has_document: input.has_document,
+        has_audio: input.has_audio,
+        has_voice: input.has_voice,
+        has_sticker: input.has_sticker,
+        has_animation: input.has_animation,
+        has_video_note: input.has_video_note,
+        has_live_photo: input.has_live_photo,
+        limit: recent_limit(input.limit),
+        sort: input.sort.unwrap_or(Sort::Newest).into(),
+        include_forwards: input.include_forwards,
+    })
+}
+
+fn rich_message_page(input: &GetMessageInput) -> Result<(usize, usize), rmcp::ErrorData> {
+    let offset = input.rich_message_offset.unwrap_or(0);
+    let limit = input.rich_message_limit.unwrap_or(MAX_RICH_MESSAGE_LIMIT);
+    if !(0..=1_000_000).contains(&offset) {
+        return Err(invalid_arguments(
+            "rich_message_offset must be between 0 and 1000000",
+        ));
+    }
+    if !(1..=MAX_RICH_MESSAGE_LIMIT).contains(&limit) {
+        return Err(invalid_arguments(format!(
+            "rich_message_limit must be between 1 and {MAX_RICH_MESSAGE_LIMIT}"
+        )));
+    }
+    Ok((offset as usize, limit as usize))
+}
+
 pub async fn get_message(
     api: &ChatReadApi,
-    input: MessageIdInput,
+    input: GetMessageInput,
 ) -> Result<serde_json::Value, rmcp::ErrorData> {
+    let (offset, limit) = rich_message_page(&input)?;
     let messages = context_messages(api, input.message_id, 0, 0).await?;
-    let message = messages
+    let mut message = messages
         .as_array()
         .and_then(|messages| messages.first())
         .cloned();
-    Ok(serde_json::json!({"found": message.is_some(), "message": message}))
+    if let Some(message) = message.as_mut().and_then(serde_json::Value::as_object_mut) {
+        // The direct getter has its own caller-controlled top-level RichMessage
+        // page; avoid serializing a duplicate default page inside `message`.
+        message.remove("rich_message");
+    }
+    let rich_message = if message.is_some() {
+        api.rich_message_projection(input.message_id, offset, limit)
+            .await
+            .map_err(|_| read_error("RichMessage lookup failed"))?
+    } else {
+        None
+    };
+    Ok(
+        serde_json::json!({"found": message.is_some(), "message": message, "rich_message": rich_message}),
+    )
 }
 
 pub async fn message_context(
@@ -521,18 +655,23 @@ pub async fn user_interactions(
     api: &ChatReadApi,
     input: UserInteractionsInput,
 ) -> Result<serde_json::Value, rmcp::ErrorData> {
-    if input.first_user_id == input.second_user_id {
-        return Err(invalid_arguments("users must be different"));
-    }
+    let limit = interaction_limit(input.first_user_id, input.second_user_id, input.limit)?;
     let interactions = api
-        .user_interactions(
-            input.first_user_id,
-            input.second_user_id,
-            input.limit.unwrap_or(DEFAULT_RECENT_LIMIT),
-        )
+        .user_interactions(input.first_user_id, input.second_user_id, limit)
         .await
         .map_err(|_| read_error("user interaction lookup failed"))?;
     messages_output("interactions", interactions)
+}
+
+fn interaction_limit(
+    first_user_id: i64,
+    second_user_id: i64,
+    limit: Option<i64>,
+) -> Result<i64, rmcp::ErrorData> {
+    if first_user_id == second_user_id {
+        return Err(invalid_arguments("users must be different"));
+    }
+    Ok(recent_limit(limit))
 }
 
 fn messages_output(
@@ -553,6 +692,51 @@ pub async fn user_profile(
         .await
         .map_err(|_| read_error("user profile lookup failed"))?;
     Ok(serde_json::json!({"found": profile.is_some(), "profile": profile}))
+}
+
+#[cfg(feature = "mcp-http-fuzz")]
+pub mod fuzz_support {
+    use super::*;
+
+    pub fn search(input: SearchMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+        search_request(input)
+    }
+
+    pub fn count(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+        count_request(input)
+    }
+
+    pub fn word_count(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+        word_count_request(input)
+    }
+
+    pub fn recent(input: RecentMessagesInput) -> Result<RecentMessagesRequest, rmcp::ErrorData> {
+        recent_request(input)
+    }
+
+    pub fn batch(input: SearchMessagesBatchInput) -> Result<(usize, i64, i64), rmcp::ErrorData> {
+        let plan = batch_search_plan(input)?;
+        Ok((plan.queries.len(), plan.limit, plan.offset))
+    }
+
+    pub fn rich_page(input: &GetMessageInput) -> Result<(usize, usize), rmcp::ErrorData> {
+        rich_message_page(input)
+    }
+
+    pub fn context_window(input: &MessageContextInput) -> (i32, i32) {
+        (
+            crate::features::chat_read_api::service::fuzz_bounded_context_window(
+                input.before.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            ),
+            crate::features::chat_read_api::service::fuzz_bounded_context_window(
+                input.after.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            ),
+        )
+    }
+
+    pub fn interactions(input: &UserInteractionsInput) -> Result<i64, rmcp::ErrorData> {
+        interaction_limit(input.first_user_id, input.second_user_id, input.limit)
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +763,15 @@ mod tests {
     }
 
     #[test]
+    fn user_id_inputs_preserve_exact_i64_values_beyond_javascript_safe_integer() {
+        for id in [9_007_199_254_740_993_i64, i64::MIN, i64::MAX] {
+            let input: UserProfileInput =
+                serde_json::from_str(&format!(r#"{{"telegram_user_id":{id}}}"#)).unwrap();
+            assert_eq!(input.telegram_user_id, id);
+        }
+    }
+
+    #[test]
     fn search_input_rejects_unknown_fields() {
         assert!(
             serde_json::from_value::<SearchMessagesInput>(serde_json::json!({
@@ -591,11 +784,83 @@ mod tests {
 
     #[test]
     fn batch_search_rejects_more_than_six_queries_before_database_access() {
+        let maximum = (0..MAX_BATCH_QUERIES)
+            .map(|index| format!("query-{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            normalize_batch_queries(maximum).unwrap().len(),
+            MAX_BATCH_QUERIES
+        );
         let queries = (0..=MAX_BATCH_QUERIES)
             .map(|index| format!("query-{index}"))
             .collect::<Vec<_>>();
         let error = normalize_batch_queries(queries).unwrap_err();
         assert_eq!(error.message, "queries must contain at most six items");
+    }
+
+    #[test]
+    fn batch_search_page_limit_clamps_at_each_boundary() {
+        assert_eq!(batch_search_limit(None), MAX_BATCH_LIMIT);
+        for (input, expected) in [
+            (i64::MIN, 1),
+            (0, 1),
+            (1, 1),
+            (MAX_BATCH_LIMIT - 1, MAX_BATCH_LIMIT - 1),
+            (MAX_BATCH_LIMIT, MAX_BATCH_LIMIT),
+            (MAX_BATCH_LIMIT + 1, MAX_BATCH_LIMIT),
+            (i64::MAX, MAX_BATCH_LIMIT),
+        ] {
+            assert_eq!(batch_search_limit(Some(input)), expected);
+        }
+    }
+
+    #[test]
+    fn recent_and_interaction_limits_are_bounded_before_dispatch() {
+        for (input, expected) in [
+            (i64::MIN, 1),
+            (0, 1),
+            (1, 1),
+            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
+            (i64::MAX, MAX_RESULT_LIMIT),
+        ] {
+            let recent =
+                serde_json::from_value::<RecentMessagesInput>(serde_json::json!({"limit": input}))
+                    .unwrap();
+            assert_eq!(recent_request(recent).unwrap().limit, expected);
+            assert_eq!(interaction_limit(1, 2, Some(input)).unwrap(), expected);
+        }
+        assert_eq!(
+            interaction_limit(42, 42, Some(1)).unwrap_err().message,
+            "users must be different"
+        );
+    }
+
+    #[test]
+    fn rich_message_page_validation_accepts_only_documented_bounds() {
+        let page = |offset, limit| {
+            serde_json::from_value::<GetMessageInput>(serde_json::json!({
+                "message_id": 1,
+                "rich_message_offset": offset,
+                "rich_message_limit": limit,
+            }))
+            .unwrap()
+        };
+        assert_eq!(rich_message_page(&page(0, 1)).unwrap(), (0, 1));
+        assert_eq!(
+            rich_message_page(&page(1_000_000, MAX_RICH_MESSAGE_LIMIT)).unwrap(),
+            (1_000_000, MAX_RICH_MESSAGE_LIMIT as usize)
+        );
+        for (offset, limit) in [
+            (-1, 1),
+            (1_000_001, 1),
+            (0, 0),
+            (0, MAX_RICH_MESSAGE_LIMIT + 1),
+        ] {
+            assert_eq!(
+                rich_message_page(&page(offset, limit)).unwrap_err().code,
+                rmcp::model::ErrorCode::INVALID_PARAMS
+            );
+        }
     }
 
     #[test]
@@ -638,6 +903,8 @@ mod tests {
             has_voice: None,
             has_sticker: None,
             has_animation: None,
+            has_video_note: None,
+            has_live_photo: None,
             match_mode: None,
             sort: None,
             limit: None,
@@ -691,6 +958,8 @@ mod tests {
             has_voice: None,
             has_sticker: None,
             has_animation: None,
+            has_video_note: None,
+            has_live_photo: None,
             match_mode: None,
             sort: None,
             limit: None,
@@ -709,5 +978,21 @@ mod tests {
         assert_eq!(error.message, "offset must be between 0 and 10000");
         assert!(parse_offset(Some(MAX_SEARCH_OFFSET)).is_ok());
         assert!(parse_offset(Some(MAX_SEARCH_OFFSET + 1)).is_err());
+    }
+
+    #[test]
+    fn search_page_limit_clamps_at_each_boundary() {
+        assert_eq!(search_limit(None), DEFAULT_SEARCH_LIMIT);
+        for (input, expected) in [
+            (i64::MIN, 1),
+            (0, 1),
+            (1, 1),
+            (MAX_RESULT_LIMIT - 1, MAX_RESULT_LIMIT - 1),
+            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
+            (MAX_RESULT_LIMIT + 1, MAX_RESULT_LIMIT),
+            (i64::MAX, MAX_RESULT_LIMIT),
+        ] {
+            assert_eq!(search_limit(Some(input)), expected);
+        }
     }
 }
