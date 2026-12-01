@@ -245,7 +245,6 @@ async fn retrieve_attachments(
     config: &TelegramMediaConfig,
     attachments: Vec<ChatMediaAttachment>,
 ) -> Vec<ContentBlock> {
-    let attachments = attachments.into_iter().take(MAX_MEDIA_PAGE_ATTACHMENTS);
     let mut content = Vec::with_capacity(MAX_MEDIA_PAGE_ATTACHMENTS * 2);
     for attachment in attachments {
         append_attachment(&mut content, config, attachment).await;
