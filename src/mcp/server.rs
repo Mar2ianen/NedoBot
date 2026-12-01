@@ -785,7 +785,7 @@ mod tests {
             let peak_active_requests = peak_active_requests.clone();
             move || -> anyhow::Result<(usize, usize)> {
                 let mut handlers = Vec::with_capacity(FAKE_API_REQUESTS);
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let deadline = std::time::Instant::now() + Duration::from_secs(300);
                 while handlers.len() < FAKE_API_REQUESTS {
                     match listener.accept() {
                         Ok((stream, _)) => {

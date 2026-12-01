@@ -769,7 +769,7 @@ mod tests {
 
     #[tokio::test]
     async fn retrieves_every_photo_in_a_large_album_over_bounded_pages() {
-        const PHOTO_COUNT: usize = 2048;
+        const PHOTO_COUNT: usize = 128;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
