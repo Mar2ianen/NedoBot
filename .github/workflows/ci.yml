@@ -184,12 +184,18 @@ jobs:
           RUST_MIN_STACK: "8388608"
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp -- --ignored --skip public_snapshot_ --skip bounded_public_snapshot_ --skip local_production_ --skip independent_community_databases --test-threads=1
 
+      - name: Run 2048-photo media MCP E2E against disposable PostgreSQL
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --lib mcp::server::tests::get_media_tool_keeps_hidden_and_foreign_files_out_of_mcp -- --ignored --exact --test-threads=1
+
       - name: Run independent two-database RMCP integration test
         env:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
           TEST_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test_b
           RUST_MIN_STACK: "8388608"
-        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp independent_community_databases_generate_manifests_and_start_isolated_mcp_servers -- --ignored --exact --test-threads=1
+        run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp isolation::independent_community_databases_generate_manifests_and_start_isolated_mcp_servers -- --ignored --exact --test-threads=1
 
       - name: Run bounded RMCP latency workload on disposable PostgreSQL
         env:
@@ -207,7 +213,7 @@ jobs:
           cleanup_fixture
           psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c \
             "insert into telegram_messages (chat_id, message_id, user_id, text) values ($fixture_chat, $fixture_message, 2147483646, 'bounded synthetic latency fixture')" >/dev/null
-          python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp bounded_public_snapshot_mcp_reads_report_latency_percentiles -- --ignored --exact --test-threads=1
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --test chat_db_mcp load::latency::bounded_public_snapshot_mcp_reads_report_latency_percentiles -- --ignored --exact --test-threads=1
 
       - name: Run manual moderation PostgreSQL integration tests
         env:

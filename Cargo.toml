@@ -60,7 +60,7 @@ required-features = ["auto-comment"]
 
 [[test]]
 name = "chat_db_mcp"
-path = "tests/chat_db_mcp.rs"
+path = "tests/chat_db_mcp/main.rs"
 required-features = ["ask", "public-mcp"]
 
 [[test]]
