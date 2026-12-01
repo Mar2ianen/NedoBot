@@ -8969,11 +8969,11 @@ async fn fixture_media_lookup_returns_all_photos_from_an_album() -> Result<()> {
             chat_id,
             message_ids[0],
             offset,
-            7,
+            4,
         )
         .await?;
         ensure!(page.total_count == attachments.len() as i64);
-        ensure!(page.attachments.len() <= 7);
+        ensure!(page.attachments.len() <= 4);
         if page.attachments.is_empty() {
             break;
         }
