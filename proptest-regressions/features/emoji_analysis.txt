@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1bbe7f705dab783a16afcbeb60054ee016ed68050184e045ab5fed5cf939063e # shrinks to emoji = "😀", cgj_count = 1
+cc eebb1d72eec33da4112213956be9805069c58f17915529d6066c05e2036a5053 # shrinks to chars = ['¡'], selected = 0
+cc cab7640e2b3b0793cffd740ca3e59c94bf4d4f3fcc3410a5f3a6bc833abce1c3 # shrinks to text = "A"
+cc d708bac80e7d99922d55db04e5302300b3acc40399097e94e24f93b946efbf33 # shrinks to chars = ['0', 'A', 'a', 'A', '0', 'A', ' ', '0', 'a', 'a'], offset = 1, length = 9

@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
         offset,
         length: 2,
     };
-    let fallback_only = analyze_telegram_text(&linked_text, &[link.clone()])
+    let fallback_only = analyze_telegram_text(&linked_text, std::slice::from_ref(&link))
         .expect("valid TextLink fallback must analyze");
     assert_offsets(&linked_text, &fallback_only.occurrences);
     let fallback_occurrences: Vec<_> = fallback_only

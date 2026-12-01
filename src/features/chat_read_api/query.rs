@@ -2,6 +2,7 @@
 
 use anyhow::{bail, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
 use super::catalog::{CatalogColumn, CatalogTable, PublicCatalog};
@@ -13,6 +14,9 @@ pub const MAX_COLUMNS: usize = 40;
 pub const DEFAULT_TEXT_PAGE_CHARS: i64 = 6000;
 pub const MAX_TEXT_PAGE_CHARS: i64 = 12000;
 const MAX_TEXT_OFFSET: i64 = 1_000_000_000;
+/// Avoid materializing arbitrarily large JSONB values while allowing reviewed public cells
+/// that exceed the generic row preview budget to be paged through.
+pub const MAX_JSON_READ_BYTES: i64 = 1024 * 1024;
 pub const MAX_ORDER_COLUMNS: usize = 8;
 const MAX_GROUPS: usize = 3;
 const MAX_TEXT_CELL_CHARS: usize = 8_192;
@@ -109,6 +113,17 @@ pub struct TextReadRequest {
     pub revision: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct JsonbValueTooLarge;
+
+impl std::fmt::Display for JsonbValueTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("reviewed JSONB value exceeds the bounded read limit")
+    }
+}
+
+impl std::error::Error for JsonbValueTooLarge {}
+
 pub fn validate_text_read(
     catalog: &PublicCatalog,
     request: &TextReadRequest,
@@ -126,9 +141,9 @@ pub fn validate_text_read(
     ensure!(
         matches!(
             column(definition, &request.column)?.pg_type.as_str(),
-            "text" | "character varying" | "character"
+            "text" | "character varying" | "character" | "jsonb"
         ),
-        "column must be reviewed text"
+        "column must be reviewed text or JSONB"
     );
     ensure!(
         (0..MAX_TEXT_OFFSET).contains(&request.offset),
@@ -155,7 +170,7 @@ fn text_key_filters(request: &TextReadRequest) -> Vec<Filter> {
         .collect()
 }
 
-/// Читаем полный reviewed text по частям; generic SELECT остаётся ограниченным.
+/// Читаем полный reviewed text или sanitised JSONB по частям; generic SELECT остаётся ограниченным.
 pub async fn read_text(
     pool: &PgPool,
     catalog: &PublicCatalog,
@@ -164,11 +179,23 @@ pub async fn read_text(
     validate_text_read(catalog, &request)?;
     let definition = table(catalog, &request.table)?;
     let name = quote(&request.column);
-    let mut sql = format!(
-        "select substring({name} from $1::text::integer for $2::text::integer) as text, char_length({name})::bigint as total_chars, md5({name}) as revision from mcp_public.{}",
-        quote(&request.table)
-    );
-    let mut binds = vec![(request.offset + 1).to_string(), request.limit.to_string()];
+    let jsonb = column(definition, &request.column)?.pg_type == "jsonb";
+    let mut sql = if jsonb {
+        format!(
+            "select case when octet_length({name}::text) <= {MAX_JSON_READ_BYTES} then {name} end as json_value, octet_length({name}::text)::bigint as total_bytes from mcp_public.{}",
+            quote(&request.table)
+        )
+    } else {
+        format!(
+            "select substring({name} from $1::text::integer for $2::text::integer) as text, char_length({name})::bigint as total_chars, md5({name}) as revision from mcp_public.{}",
+            quote(&request.table)
+        )
+    };
+    let mut binds = if jsonb {
+        Vec::new()
+    } else {
+        vec![(request.offset + 1).to_string(), request.limit.to_string()]
+    };
     append_filters(
         &mut sql,
         definition,
@@ -179,24 +206,74 @@ pub async fn read_text(
         .fetch_optional(pool)
         .await?;
     let Some(row) = row else {
-        return Ok(json!({"found":false,"text":null,"has_more":false,"next_offset":null}));
+        return Ok(text_not_found_output());
     };
-    let text: Option<String> = row.try_get("text")?;
-    let total: Option<i64> = row.try_get("total_chars")?;
-    let revision: Option<String> = row.try_get("revision")?;
+    let (text, total, revision) = if jsonb {
+        let total_bytes: Option<i64> = row.try_get("total_bytes")?;
+        if total_bytes.is_some_and(|bytes| bytes > MAX_JSON_READ_BYTES) {
+            return Err(JsonbValueTooLarge.into());
+        }
+        let value: Option<Value> = row.try_get("json_value")?;
+        let text = value
+            .map(sanitize)
+            .map(|value| serde_json::to_string(&value))
+            .transpose()?;
+        let total = text.as_ref().map(|text| text.chars().count() as i64);
+        let revision = text.as_ref().map(|text| {
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        let page = text.as_ref().map(|text| {
+            text.chars()
+                .skip(request.offset as usize)
+                .take(request.limit as usize)
+                .collect::<String>()
+        });
+        (page, total, revision)
+    } else {
+        let text: Option<String> = row.try_get("text")?;
+        let total: Option<i64> = row.try_get("total_chars")?;
+        let revision: Option<String> = row.try_get("revision")?;
+        (text, total, revision)
+    };
     ensure!(
         request.revision.is_none() || request.revision == revision,
-        "text revision changed; restart at offset 0"
+        "value revision changed; restart at offset 0"
     );
     ensure!(
         total.is_none_or(|total| request.offset <= total),
         "offset exceeds text length"
     );
+    Ok(text_found_output(request, text, total, revision))
+}
+
+fn text_not_found_output() -> Value {
+    json!({"found": false, "text": null, "has_more": false, "next_offset": null})
+}
+
+fn text_found_output(
+    request: TextReadRequest,
+    text: Option<String>,
+    total_chars: Option<i64>,
+    revision: Option<String>,
+) -> Value {
     let returned_chars = text.as_ref().map_or(0, |text| text.chars().count() as i64);
-    let has_more = total.is_some_and(|total| request.offset + returned_chars < total);
-    Ok(
-        json!({"found":true,"table":request.table,"column":request.column,"key":request.key,"text":text,"offset":request.offset,"total_chars":total,"returned_chars":returned_chars,"revision":revision,"has_more":has_more,"next_offset":has_more.then_some(request.offset+returned_chars)}),
-    )
+    let has_more = total_chars.is_some_and(|total| request.offset + returned_chars < total);
+    json!({
+        "found": true,
+        "table": request.table,
+        "column": request.column,
+        "key": request.key,
+        "text": text,
+        "offset": request.offset,
+        "total_chars": total_chars,
+        "returned_chars": returned_chars,
+        "revision": revision,
+        "has_more": has_more,
+        "next_offset": has_more.then_some(request.offset + returned_chars),
+    })
 }
 
 pub async fn select(
@@ -1074,6 +1151,95 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn page_json_pins_complete_envelope_and_nullable_cursor() {
+        let next = page_json(Page {
+            rows: vec![json!({"id": 7, "label": "visible", "nullable": null})],
+            next_offset: Some(8),
+            has_more: true,
+        });
+        let object = next.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert!(object.contains_key("rows"));
+        assert!(object.contains_key("next_cursor"));
+        assert!(object.contains_key("has_more"));
+        assert!(next["rows"].is_array());
+        assert_eq!(next["rows"][0]["id"].as_i64(), Some(7));
+        assert!(next["rows"][0]["label"].is_string());
+        assert!(next["rows"][0]["nullable"].is_null());
+        assert_eq!(
+            next["next_cursor"].as_str(),
+            Some(encode_cursor(8).as_str())
+        );
+        assert!(next["has_more"].as_bool().unwrap());
+
+        let final_page = page_json(Page {
+            rows: Vec::new(),
+            next_offset: None,
+            has_more: false,
+        });
+        assert!(final_page["rows"].as_array().unwrap().is_empty());
+        assert!(final_page["next_cursor"].is_null());
+        assert!(!final_page["has_more"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn text_read_outputs_pin_missing_and_paginated_value_shapes() {
+        let missing = text_not_found_output();
+        assert_eq!(missing.as_object().unwrap().len(), 4);
+        assert_eq!(missing["found"], false);
+        assert!(missing["text"].is_null());
+        assert_eq!(missing["has_more"], false);
+        assert!(missing["next_offset"].is_null());
+
+        let found = text_found_output(
+            TextReadRequest {
+                table: "telegram_messages".into(),
+                column: "text".into(),
+                key: BTreeMap::from([
+                    ("chat_id".into(), json!(-1)),
+                    ("message_id".into(), json!(42)),
+                ]),
+                offset: 1,
+                limit: 2,
+                revision: None,
+            },
+            Some("é🧪".into()),
+            Some(5),
+            Some("a".repeat(64)),
+        );
+        assert_eq!(found.as_object().unwrap().len(), 11);
+        for key in [
+            "found",
+            "table",
+            "column",
+            "key",
+            "text",
+            "offset",
+            "total_chars",
+            "returned_chars",
+            "revision",
+            "has_more",
+            "next_offset",
+        ] {
+            assert!(
+                found.as_object().unwrap().contains_key(key),
+                "missing {key}"
+            );
+        }
+        assert_eq!(found["found"], true);
+        assert!(found["table"].is_string());
+        assert!(found["column"].is_string());
+        assert!(found["key"].is_object());
+        assert_eq!(found["text"], "é🧪");
+        assert_eq!(found["offset"], 1);
+        assert_eq!(found["total_chars"], 5);
+        assert_eq!(found["returned_chars"], 2);
+        assert_eq!(found["revision"].as_str().unwrap().len(), 64);
+        assert_eq!(found["has_more"], true);
+        assert_eq!(found["next_offset"], 3);
+    }
     use crate::features::chat_read_api::catalog::{
         CatalogColumn, CatalogScope, CatalogTable, PublicCatalog,
     };
@@ -1325,6 +1491,26 @@ mod tests {
     }
 
     #[test]
+    fn jsonb_continuation_requires_a_reviewed_non_sensitive_column() {
+        let catalog = catalog(&[("payload", "jsonb"), ("api_token", "jsonb")]);
+        let request = |column: &str| TextReadRequest {
+            table: "test".into(),
+            column: column.into(),
+            key: BTreeMap::from([("id".into(), json!(1))]),
+            offset: 0,
+            limit: 100,
+            revision: None,
+        };
+        validate_text_read(&catalog, &request("payload")).unwrap();
+        assert!(
+            validate_text_read(&catalog, &request("api_token"))
+                .unwrap_err()
+                .to_string()
+                .contains("redacted")
+        );
+    }
+
+    #[test]
     fn regex_literal_escapes_metacharacters() {
         assert_eq!(regex_literal("a+b"), "a\\+b");
     }
@@ -1332,6 +1518,83 @@ mod tests {
     #[test]
     fn like_literal_escapes_wildcards_and_backslashes() {
         assert_eq!(escape_like_literal("100%_done\\"), "100\\%\\_done\\\\");
+    }
+
+    #[test]
+    fn generated_text_predicates_keep_untrusted_payloads_out_of_sql() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0x10_12_11_10_09_08_07_06);
+        let payloads = proptest::collection::vec(any::<char>(), 0..=64)
+            .prop_map(|characters| characters.into_iter().collect::<String>());
+        let cases = (payloads, any::<bool>(), 0_u8..4);
+        let definition = catalog(&[("text", "text")]);
+        let definition = definition.tables.get("test").unwrap();
+        let mut runner = TestRunner::new(Config {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner.run(&cases, |(payload, case_sensitive, operator)| {
+            let operation = match operator {
+                0 => FilterOp::Contains,
+                1 => FilterOp::StartsWith,
+                2 => FilterOp::EndsWith,
+                _ => FilterOp::WholeWord,
+            };
+            let mut sql = String::new();
+            let mut binds = Vec::new();
+            append_filters(
+                &mut sql,
+                definition,
+                &[Filter {
+                    column: "text".to_owned(),
+                    op: operation,
+                    value: Some(Value::String(payload.clone())),
+                    values: vec![],
+                    case_sensitive,
+                }],
+                &mut binds,
+            )
+            .expect("text predicates over reviewed columns must validate");
+
+            let expected_bind = match operation {
+                FilterOp::Contains => format!("%{}%", escape_like_literal(&payload)),
+                FilterOp::StartsWith => format!("{}%", escape_like_literal(&payload)),
+                FilterOp::EndsWith => format!("%{}", escape_like_literal(&payload)),
+                FilterOp::WholeWord => format!(r"\m{}\M", regex_literal(&payload)),
+                _ => unreachable!(),
+            };
+            prop_assert_eq!(binds, vec![expected_bind]);
+            match operation {
+                FilterOp::Contains | FilterOp::StartsWith | FilterOp::EndsWith => {
+                    let expected_operator = if case_sensitive { "like" } else { "ilike" };
+                    let expected_sql = format!(
+                        " where \"text\"::text {expected_operator} $1 escape '\\'"
+                    );
+                    prop_assert_eq!(sql, expected_sql);
+                }
+                FilterOp::WholeWord => {
+                    let expected_sql = format!(
+                        " where \"text\"::text {} $1",
+                        if case_sensitive { "~" } else { "~*" }
+                    );
+                    prop_assert_eq!(sql, expected_sql);
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        }).unwrap_or_else(|error| panic!(
+            "case_id=mcp-text-predicate-bindings seed={seed} sha={} replay=sh scripts/replay_quality_case.sh mcp-text-predicate-bindings {seed}: {error}",
+            std::env::var("NEDOBOT_TEST_SHA").unwrap_or_else(|_| "local-unpinned".to_owned())
+        ));
     }
 
     #[test]
@@ -1421,6 +1684,17 @@ mod tests {
 
     #[test]
     fn caps_order_columns() {
+        assert!(
+            validate_order_columns(
+                &(0..MAX_ORDER_COLUMNS)
+                    .map(|_| OrderBy {
+                        column: "id".to_string(),
+                        direction: OrderDirection::Asc,
+                    })
+                    .collect::<Vec<_>>()
+            )
+            .is_ok()
+        );
         let order = (0..=MAX_ORDER_COLUMNS)
             .map(|_| OrderBy {
                 column: "id".to_string(),
@@ -1428,6 +1702,89 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(validate_order_columns(&order).is_err());
+    }
+
+    #[test]
+    fn select_page_limit_and_offset_boundaries_are_explicit() {
+        let catalog = catalog(&[]);
+        let request = |limit, offset| SelectRequest {
+            table: "test".to_string(),
+            columns: vec!["id".to_string()],
+            filters: vec![],
+            order_by: vec![],
+            limit,
+            offset,
+        };
+        for limit in [1, MAX_LIMIT] {
+            assert!(validate_select(&catalog, &request(Some(limit), 0)).is_ok());
+        }
+        for limit in [0, MAX_LIMIT + 1] {
+            assert!(validate_select(&catalog, &request(Some(limit), 0)).is_err());
+        }
+        assert!(validate_select(&catalog, &request(Some(1), -1)).is_err());
+    }
+
+    #[test]
+    fn generic_queries_reject_tables_outside_reviewed_catalog() {
+        let catalog = catalog(&[]);
+        let request = SelectRequest {
+            table: "unreviewed_private_table".to_string(),
+            columns: vec!["id".to_string()],
+            filters: vec![],
+            order_by: vec![],
+            limit: Some(1),
+            offset: 0,
+        };
+        let error = validate_select(&catalog, &request).unwrap_err();
+        assert_eq!(error.to_string(), "unknown table");
+    }
+
+    #[test]
+    fn generic_query_filter_and_group_limits_accept_exact_boundary_only() {
+        let catalog = catalog(&[]);
+        let filters = |count| {
+            (0..count)
+                .map(|_| filter("id", FilterOp::Eq, Some(json!(1)), vec![]))
+                .collect::<Vec<_>>()
+        };
+        assert!(validate_count(&catalog, "test", &filters(MAX_FILTERS)).is_ok());
+        assert!(validate_count(&catalog, "test", &filters(MAX_FILTERS + 1)).is_err());
+        let aggregate = |group_count, filter_count| AggregateRequest {
+            table: "test".to_string(),
+            operation: Aggregate::Count,
+            column: None,
+            group_by: (0..group_count)
+                .map(|index| ["id", "created_at", "message_id"][index % 3].to_string())
+                .collect(),
+            filters: filters(filter_count),
+        };
+        assert!(validate_aggregate(&catalog, &aggregate(MAX_GROUPS, MAX_FILTERS)).is_ok());
+        assert!(validate_aggregate(&catalog, &aggregate(MAX_GROUPS + 1, 0)).is_err());
+        assert!(validate_aggregate(&catalog, &aggregate(0, MAX_FILTERS + 1)).is_err());
+    }
+
+    #[test]
+    fn text_page_character_and_offset_boundaries_are_explicit() {
+        let catalog = catalog(&[("body", "text")]);
+        let request = |limit, offset| TextReadRequest {
+            table: "test".to_string(),
+            column: "body".to_string(),
+            key: BTreeMap::from([("id".to_string(), json!(1))]),
+            offset,
+            limit,
+            revision: None,
+        };
+        for (limit, offset) in [(1, 0), (MAX_TEXT_PAGE_CHARS, MAX_TEXT_OFFSET - 1)] {
+            assert!(validate_text_read(&catalog, &request(limit, offset)).is_ok());
+        }
+        for (limit, offset) in [
+            (0, 0),
+            (MAX_TEXT_PAGE_CHARS + 1, 0),
+            (1, -1),
+            (1, MAX_TEXT_OFFSET),
+        ] {
+            assert!(validate_text_read(&catalog, &request(limit, offset)).is_err());
+        }
     }
 
     #[test]
@@ -1455,6 +1812,36 @@ mod tests {
     }
 
     #[test]
+    fn explicit_column_limit_accepts_forty_and_rejects_forty_one() {
+        let mut catalog = catalog(&[]);
+        let definition = catalog.tables.get_mut("test").unwrap();
+        for index in 0..MAX_COLUMNS {
+            definition.columns.insert(
+                format!("extra_{index}"),
+                CatalogColumn {
+                    pg_type: "text".to_string(),
+                    nullable: true,
+                },
+            );
+        }
+        let request = |columns| SelectRequest {
+            table: "test".to_string(),
+            columns,
+            filters: vec![],
+            order_by: vec![],
+            limit: Some(1),
+            offset: 0,
+        };
+        let exact = (0..MAX_COLUMNS)
+            .map(|index| format!("extra_{index}"))
+            .collect::<Vec<_>>();
+        assert!(validate_select(&catalog, &request(exact.clone())).is_ok());
+        let mut too_many = exact;
+        too_many.push("id".to_string());
+        assert!(validate_select(&catalog, &request(too_many)).is_err());
+    }
+
+    #[test]
     fn response_budget_returns_a_partial_page() {
         let rows = vec![
             json!({"text": "a".repeat(MAX_LOGICAL_ROWS_BYTES / 2 + 100)}),
@@ -1472,6 +1859,35 @@ mod tests {
     }
 
     #[test]
+    fn response_budget_accepts_exact_limit_and_rejects_one_byte_over() {
+        let empty_row = json!({"x": ""});
+        let json_overhead = serde_json::to_vec(&empty_row).unwrap().len();
+        let exact_payload_len = MAX_LOGICAL_ROWS_BYTES - 3 - json_overhead;
+        let exact_row = json!({"x": "a".repeat(exact_payload_len)});
+        let exact_row_bytes = serde_json::to_vec(&exact_row).unwrap().len() + 1;
+        assert_eq!(2 + exact_row_bytes, MAX_LOGICAL_ROWS_BYTES);
+
+        let (rows, has_more) = sanitize_rows_within_budget(vec![exact_row]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!has_more);
+
+        let over_row = json!({"x": "a".repeat(exact_payload_len + 1)});
+        let over_row_bytes = serde_json::to_vec(&over_row).unwrap().len() + 1;
+        assert_eq!(2 + over_row_bytes, MAX_LOGICAL_ROWS_BYTES + 1);
+        assert!(sanitize_rows_within_budget(vec![over_row]).is_err());
+    }
+
+    #[test]
+    fn response_budget_accumulates_multiple_small_rows_additively() {
+        let rows = (0..4)
+            .map(|index| json!({"index": index, "text": "a".repeat(100)}))
+            .collect::<Vec<_>>();
+        let (rows, has_more) = sanitize_rows_within_budget(rows).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(!has_more);
+    }
+
+    #[test]
     fn text_array_selection_marks_item_and_cardinality_truncation() {
         let field = CatalogColumn {
             pg_type: "text[]".to_string(),
@@ -1482,6 +1898,30 @@ mod tests {
         assert!(sql.contains("|| '…'"));
         assert!(sql.contains("cardinality(\"entities\") > 16"));
         assert!(sql.contains("exists (select 1 from unnest(\"entities\")"));
+    }
+
+    #[test]
+    fn all_supported_selection_types_keep_truncation_rules() {
+        for (column, pg_type, expected_fragment) in [
+            ("body", "text", "char_length(\"body\") >"),
+            ("payload", "jsonb", "octet_length(\"payload\"::text) >"),
+            ("entities", "text[]", "cardinality(\"entities\") >"),
+            ("ids", "integer[]", "cardinality(\"ids\") >"),
+        ] {
+            let field = CatalogColumn {
+                pg_type: pg_type.to_owned(),
+                nullable: true,
+            };
+            let sql = selection(column, &field).unwrap().join(", ");
+            assert!(
+                sql.contains(expected_fragment),
+                "{pg_type} selection must keep its bounded projection"
+            );
+            assert!(
+                sql.contains(&format!(" as \"__mcp_truncated__{column}\"")),
+                "{pg_type} selection must report truncation"
+            );
+        }
     }
 
     #[test]

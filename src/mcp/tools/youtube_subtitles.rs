@@ -188,7 +188,7 @@ pub(crate) fn validate_languages(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetSubtitlesInput {
     /// HTTPS URLs from youtube.com or youtu.be; playlists and non-video paths are rejected.
@@ -223,21 +223,23 @@ pub struct GetSubtitlesOutput {
     pub videos: Vec<YoutubeSubtitle>,
 }
 
-pub async fn get_subtitles(
-    service: Option<&YoutubeSubtitlesService>,
+struct SubtitleRequestPlan {
+    urls: Vec<(String, String)>,
+    offset: usize,
+    page_chars: usize,
+    transcript_id: Option<String>,
+}
+
+fn validate_subtitle_request(
     input: GetSubtitlesInput,
-) -> Result<GetSubtitlesOutput, rmcp::ErrorData> {
-    let Some(service) = service else {
-        return Err(read_error("YouTube subtitles are disabled"));
-    };
-    let config = &service.config;
-    if input.urls.is_empty() || input.urls.len() > config.max_videos {
+    max_videos: usize,
+    max_chars: usize,
+) -> Result<SubtitleRequestPlan, rmcp::ErrorData> {
+    if input.urls.is_empty() || input.urls.len() > max_videos {
         return Err(invalid_arguments(format!(
-            "urls must contain between 1 and {} video URLs",
-            config.max_videos
+            "urls must contain between 1 and {max_videos} video URLs"
         )));
     }
-
     let urls = input
         .urls
         .iter()
@@ -247,10 +249,8 @@ pub async fn get_subtitles(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let budget = input
-        .max_chars
-        .unwrap_or(DEFAULT_PAGE_CHARS.min(config.max_chars));
-    if budget == 0 || budget > config.max_chars {
+    let budget = input.max_chars.unwrap_or(DEFAULT_PAGE_CHARS.min(max_chars));
+    if budget == 0 || budget > max_chars {
         return Err(invalid_arguments(
             "max_chars exceeds the configured page budget",
         ));
@@ -267,15 +267,31 @@ pub async fn get_subtitles(
             "page budget must allow at least one character per video",
         ));
     }
-    let mut videos = Vec::with_capacity(urls.len());
-    let page_chars = budget / urls.len();
-    for (video_id, canonical_url) in urls {
+    Ok(SubtitleRequestPlan {
+        page_chars: budget / urls.len(),
+        urls,
+        offset: input.offset,
+        transcript_id: input.transcript_id,
+    })
+}
+
+pub async fn get_subtitles(
+    service: Option<&YoutubeSubtitlesService>,
+    input: GetSubtitlesInput,
+) -> Result<GetSubtitlesOutput, rmcp::ErrorData> {
+    let Some(service) = service else {
+        return Err(read_error("YouTube subtitles are disabled"));
+    };
+    let config = &service.config;
+    let plan = validate_subtitle_request(input, config.max_videos, config.max_chars)?;
+    let mut videos = Vec::with_capacity(plan.urls.len());
+    for (video_id, canonical_url) in plan.urls {
         let transcript = service.load(&video_id, &canonical_url).await?;
         let mut video = subtitle_page(
             transcript.as_deref(),
-            input.offset,
-            page_chars,
-            input.transcript_id.as_deref(),
+            plan.offset,
+            plan.page_chars,
+            plan.transcript_id.as_deref(),
         )?;
         video.video_id = video_id;
         video.url = canonical_url;
@@ -290,6 +306,9 @@ fn subtitle_page(
     limit: usize,
     expected_id: Option<&str>,
 ) -> Result<YoutubeSubtitle, rmcp::ErrorData> {
+    if limit == 0 {
+        return Err(invalid_arguments("subtitle page limit must be positive"));
+    }
     let mut video = YoutubeSubtitle {
         video_id: String::new(),
         url: String::new(),
@@ -372,6 +391,37 @@ pub fn canonical_video_url(value: &str) -> Option<(String, String)> {
         return None;
     }
     Some((id.clone(), format!("https://www.youtube.com/watch?v={id}")))
+}
+
+#[cfg(feature = "mcp-http-fuzz")]
+pub mod fuzz_support {
+    use super::*;
+
+    pub fn request(
+        input: GetSubtitlesInput,
+        max_videos: usize,
+        max_chars: usize,
+    ) -> Result<(usize, usize, usize), rmcp::ErrorData> {
+        let plan = validate_subtitle_request(input, max_videos, max_chars)?;
+        Ok((plan.urls.len(), plan.offset, plan.page_chars))
+    }
+
+    pub fn page(
+        text: &str,
+        language: &str,
+        transcript_id: &str,
+        offset: usize,
+        limit: usize,
+        expected_id: Option<&str>,
+    ) -> Result<YoutubeSubtitle, rmcp::ErrorData> {
+        let transcript = Transcript {
+            text: text.to_owned(),
+            language: language.to_owned(),
+            id: transcript_id.to_owned(),
+            subtitle_end_seconds: None,
+        };
+        subtitle_page(Some(&transcript), offset, limit, expected_id)
+    }
 }
 
 async fn fetch_one(
@@ -598,6 +648,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subtitle_output_serializes_every_pagination_field_with_stable_types() {
+        let value = serde_json::to_value(GetSubtitlesOutput {
+            videos: vec![YoutubeSubtitle {
+                video_id: "abcdefghijk".into(),
+                url: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+                transcript: Some("hello".into()),
+                note: None,
+                language: Some("en".into()),
+                transcript_id: Some("v1".into()),
+                total_chars: 5,
+                offset: 0,
+                returned_chars: 5,
+                has_more: false,
+                next_offset: None,
+                subtitle_end_seconds: Some(3.5),
+            }],
+        })
+        .unwrap();
+
+        let video = &value["videos"][0];
+        let object = video.as_object().unwrap();
+        let expected = [
+            "video_id",
+            "url",
+            "transcript",
+            "note",
+            "language",
+            "transcript_id",
+            "total_chars",
+            "offset",
+            "returned_chars",
+            "has_more",
+            "next_offset",
+            "subtitle_end_seconds",
+        ];
+        assert_eq!(object.len(), expected.len());
+        for key in expected {
+            assert!(object.contains_key(key), "missing output field {key}");
+        }
+        assert!(video["video_id"].is_string());
+        assert!(video["url"].is_string());
+        assert!(video["transcript"].is_string());
+        assert!(video["note"].is_null());
+        assert!(video["language"].is_string());
+        assert!(video["transcript_id"].is_string());
+        for key in ["total_chars", "offset", "returned_chars"] {
+            assert!(
+                video[key].is_u64(),
+                "{key} must serialize as an unsigned integer"
+            );
+        }
+        assert!(video["has_more"].is_boolean());
+        assert!(video["next_offset"].is_null());
+        assert!(video["subtitle_end_seconds"].is_number());
+    }
+
+    #[test]
     fn accepts_only_direct_youtube_video_urls() {
         assert_eq!(
             canonical_video_url("https://youtu.be/abcdefghijk?t=30"),
@@ -677,6 +784,101 @@ exit {exit_code}
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn subtitle_input_page_and_offset_boundaries_are_explicit() {
+        let vtt = format!(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{}\n",
+            "x".repeat(12_000)
+        );
+        let (directory, service) = fixture_provider(&vtt, 0);
+
+        let mut invalid = Vec::new();
+        let mut input = page_input(0, None);
+        input.urls.clear();
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.urls.push("https://youtu.be/zyxwvutsrqp".into());
+        input.urls.push("https://youtu.be/abcdefghijk".into());
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.max_chars = Some(0);
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.max_chars = Some(12_001);
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.transcript_id = Some("a".repeat(63));
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.transcript_id = Some("g".repeat(64));
+        invalid.push(input);
+        let mut input = page_input(0, None);
+        input.urls.push("https://youtu.be/zyxwvutsrqp".into());
+        input.max_chars = Some(1);
+        invalid.push(input);
+
+        for input in invalid {
+            assert!(get_subtitles(Some(&service), input).await.is_err());
+        }
+        assert!(
+            !directory.path().join("calls").exists(),
+            "invalid page arguments must be rejected before launching yt-dlp"
+        );
+
+        let mut minimum_page = page_input(0, None);
+        minimum_page.max_chars = Some(1);
+        let first = get_subtitles(Some(&service), minimum_page).await.unwrap();
+        assert_eq!(first.videos[0].transcript.as_deref(), Some("x"));
+        assert_eq!(first.videos[0].returned_chars, 1);
+        assert_eq!(first.videos[0].next_offset, Some(1));
+
+        let mut max_page = page_input(0, None);
+        max_page.max_chars = Some(12_000);
+        let exact_max = get_subtitles(Some(&service), max_page).await.unwrap();
+        assert_eq!(exact_max.videos[0].returned_chars, 12_000);
+        assert_eq!(exact_max.videos[0].total_chars, 12_000);
+        assert!(!exact_max.videos[0].has_more);
+        assert_eq!(exact_max.videos[0].next_offset, None);
+
+        let mut max_urls = page_input(0, None);
+        max_urls.urls.push("https://youtu.be/zyxwvutsrqp".into());
+        max_urls.max_chars = Some(2);
+        let max_url_result = get_subtitles(Some(&service), max_urls).await.unwrap();
+        assert_eq!(max_url_result.videos.len(), 2);
+        assert!(
+            max_url_result
+                .videos
+                .iter()
+                .all(|video| video.transcript.as_deref() == Some("x"))
+        );
+
+        let transcript = Transcript {
+            text: "🧪x".to_owned(),
+            language: "ru".to_owned(),
+            id: "a".repeat(64),
+            subtitle_end_seconds: None,
+        };
+        let end = subtitle_page(Some(&transcript), 2, 1, Some(&transcript.id)).unwrap();
+        assert_eq!(end.transcript.as_deref(), Some(""));
+        assert_eq!(end.offset, 2);
+        assert_eq!(end.returned_chars, 0);
+        assert!(!end.has_more);
+        assert!(end.next_offset.is_none());
+        assert_eq!(
+            subtitle_page(Some(&transcript), 3, 1, Some(&transcript.id))
+                .unwrap_err()
+                .message,
+            "offset exceeds transcript length"
+        );
+        assert_eq!(
+            subtitle_page(Some(&transcript), 0, 0, Some(&transcript.id))
+                .unwrap_err()
+                .code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn complete_long_video_roundtrips_without_gaps_and_fetches_once() {
         let mut vtt = String::from("WEBVTT\n\n");
         for index in 0..240 {
@@ -750,6 +952,27 @@ exit {exit_code}
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_subtitle_file_over_eight_mib_is_rejected_before_reading() {
+        let prefix = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n";
+        let target_bytes = MAX_TEXT_FILE_BYTES as usize + 1;
+        let body_chars = target_bytes - prefix.len() - 1;
+        let vtt = format!("{prefix}{}\n", "x".repeat(body_chars));
+        assert_eq!(vtt.len(), target_bytes);
+        let (directory, service) = fixture_provider(&vtt, 0);
+
+        let error = get_subtitles(Some(&service), page_input(0, None))
+            .await
+            .expect_err("provider output larger than the per-file budget must be rejected");
+        assert_eq!(error.message, "subtitle file exceeds the safe size limit");
+        assert!(service.cached("abcdefghijk").await.is_none());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("calls")).unwrap(),
+            "x"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn timed_out_provider_process_is_killed_and_not_cached() {
@@ -793,6 +1016,52 @@ exit {exit_code}
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "timed-out subprocess {pid} must not survive cancellation"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run only inside a network namespace sandbox such as bwrap --unshare-net"]
+    async fn isolated_provider_subprocess_cannot_reach_private_metadata_address() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_directory, service) = fixture_provider("", 0);
+        std::fs::write(
+            &service.config.command,
+            r##"#!/usr/bin/python3
+import socket
+import sys
+
+if not any("youtu.be/abcdefghijk" in argument for argument in sys.argv):
+    sys.exit(23)
+
+client = socket.socket()
+client.settimeout(0.25)
+try:
+    client.connect(("169.254.169.254", 80))
+except OSError:
+    print("simulated redirect to private metadata address was blocked", file=sys.stderr)
+    sys.exit(24)
+else:
+    print("unexpected connection to private metadata address", file=sys.stderr)
+    sys.exit(0)
+"##,
+        )
+        .expect("isolated fake provider script must be writable");
+        let mut permissions = std::fs::metadata(&service.config.command)
+            .expect("isolated fake provider metadata must be readable")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&service.config.command, permissions)
+            .expect("isolated fake provider must be executable");
+
+        let error = get_subtitles(Some(&service), page_input(0, None))
+            .await
+            .expect_err("provider must fail after its private-address redirect is blocked");
+        assert_eq!(
+            error.message,
+            "subtitle provider failed; partial files were not returned"
+        );
+        assert!(!error.message.contains("169.254.169.254"));
     }
 
     #[cfg(unix)]

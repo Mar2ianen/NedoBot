@@ -20,7 +20,8 @@ pub async fn build_pool() -> anyhow::Result<PgPool> {
 pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     // Keep this macro adjacent to migrations so sqlx recompiles embedded migration changes,
     // including the explicit retirement of the unused LOLS mirror.
-    // Touched with each migration addition because SQLx embeds this directory at compile time.
+    // Touched with each migration addition because SQLx embeds this directory at compile time,
+    // including current/legacy public Poll fields and all bounded private Poll media kinds.
     // Includes the durable profile refresh intent migration.
     const KNOWN_UNRESOLVED_PRODUCTION_MIGRATIONS: &[i64] = &[20260927120000];
 

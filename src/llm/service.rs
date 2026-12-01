@@ -618,6 +618,8 @@ mod tests {
         let _guard = PROFILE_ENV_LOCK.lock().await;
         let primary_calls = Arc::new(AtomicUsize::new(0));
         let calls = primary_calls.clone();
+        let primary_started = Arc::new(tokio::sync::Notify::new());
+        let server_started = Arc::clone(&primary_started);
         let reply = || {
             Json(
                 json!({"id":"mock-chat","object":"chat.completion","created":1,"model":"mock-model",
@@ -626,9 +628,11 @@ mod tests {
         };
         let primary = post(move || {
             let calls = calls.clone();
+            let started = Arc::clone(&server_started);
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 reply()
             }
         });
@@ -681,14 +685,23 @@ thinking = "none"
             num_predict: 128,
             output_budget_policy: OutputBudgetPolicy::Fixed,
         };
+        let mut primary_attempt = tokio::spawn({
+            let config = config.clone();
+            async move { generate_chat_audited_checked(&config, options(0)).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            primary_started.notified(),
+        )
+        .await
+        .expect("primary request must reach the controlled test provider");
         assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                generate_chat_audited_checked(&config, options(0))
-            )
-            .await
-            .is_err()
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut primary_attempt)
+                .await
+                .is_err()
         );
+        primary_attempt.abort();
+        let _ = primary_attempt.await;
         let generated = generate_chat_audited_checked(&config, options(1))
             .await
             .unwrap();

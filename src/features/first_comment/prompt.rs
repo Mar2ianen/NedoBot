@@ -146,6 +146,7 @@ struct ChatEvidenceMessage {
     message_id: i32,
     author_name: String,
     text: String,
+    transcription: Option<String>,
     reply_to_message_id: Option<i32>,
 }
 
@@ -210,6 +211,10 @@ fn build_llm_user_prompt(input: &FirstCommentPromptInput<'_>) -> String {
                                 message_id: message.message_id,
                                 author_name: message.author.clone(),
                                 text: truncate_chars(&compact_text(&message.text), 500),
+                                transcription: message
+                                    .transcription
+                                    .as_deref()
+                                    .map(|text| truncate_chars(&compact_text(text), 500)),
                                 reply_to_message_id: message.reply_to_message_id,
                             })
                             .collect()
@@ -449,12 +454,16 @@ mod tests {
             messages: vec![ChatMessage {
                 message_id: 41,
                 user_id: Some(1),
+                via_bot_id: None,
                 author_name: "thread_user".to_string(),
                 author: "thread_user".to_string(),
                 author_url: None,
                 is_forwarded: false,
                 forwarded_from: None,
                 text: "Исходный вопрос".to_string(),
+                rich_message: None,
+                media: crate::features::chat_read_api::types::ChatMediaFlags::default(),
+                transcription: Some("тестовая расшифровка".to_string()),
                 reply_to_message_id: None,
                 created_at: "2026-07-26T00:00:00Z".to_string(),
                 relevance: 0,
@@ -488,6 +497,10 @@ mod tests {
         assert_eq!(
             context["chat_evidence"][0]["context"][0]["text"],
             "Исходный вопрос"
+        );
+        assert_eq!(
+            context["chat_evidence"][0]["context"][0]["transcription"],
+            "тестовая расшифровка"
         );
         assert!(prompt.user.ends_with(USER_CONTEXT_TASK));
     }

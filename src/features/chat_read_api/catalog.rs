@@ -172,6 +172,13 @@ impl PublicCatalog {
             validate_public_view_scope(pool, table).await?;
         }
         validate_scoped_view(pool, "mcp_private", "telegram_media", &mut Vec::new()).await?;
+        validate_scoped_view(
+            pool,
+            "mcp_private",
+            "telegram_rich_messages",
+            &mut Vec::new(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -354,10 +361,23 @@ fn normalize_array_type(udt_name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io::Write;
 
     use super::{PublicCatalog, filter_operators};
     use crate::features::chat_read_api::types::ChatReadScope;
+
+    fn object_keys(value: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<&str> {
+        value.keys().map(String::as_str).collect()
+    }
+
+    fn load_test_catalog() -> (tempfile::NamedTempFile, PublicCatalog) {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(manifest("messages").as_bytes()).unwrap();
+        let scope = ChatReadScope::new("test", -1001932061163, Some(-1001575496091)).unwrap();
+        let catalog = PublicCatalog::load(file.path().to_str().unwrap(), &scope).unwrap();
+        (file, catalog)
+    }
 
     fn manifest(table: &str) -> String {
         format!(
@@ -401,6 +421,60 @@ nullable = false
             .collect::<Vec<_>>();
         assert_eq!(operators, ["is_null", "is_not_null"]);
         assert!(filter_operators("text").contains(&"whole_word"));
+    }
+
+    #[test]
+    #[cfg(feature = "public-mcp")]
+    fn list_tables_mcp_output_has_a_stable_nested_shape() {
+        let (_file, catalog) = load_test_catalog();
+        let output = crate::mcp::tools::catalog::ListTablesOutput {
+            tables: catalog.list_tables(),
+        };
+        let value = serde_json::to_value(output).unwrap();
+        assert_eq!(
+            object_keys(value.as_object().unwrap()),
+            BTreeSet::from(["tables"])
+        );
+        let tables = value["tables"].as_array().unwrap();
+        assert_eq!(tables.len(), 1);
+        let table = tables[0].as_object().unwrap();
+        assert_eq!(
+            object_keys(table),
+            BTreeSet::from(["approximate_rows", "description", "name", "primary_key"])
+        );
+        assert_eq!(table["name"].as_str(), Some("messages"));
+        assert_eq!(table["description"].as_str(), Some("test"));
+        assert_eq!(table["primary_key"], serde_json::json!(["id"]));
+        assert!(table["approximate_rows"].is_null());
+    }
+
+    #[test]
+    #[cfg(feature = "public-mcp")]
+    fn describe_table_mcp_output_has_a_stable_column_contract() {
+        let (_file, catalog) = load_test_catalog();
+        let output = crate::mcp::tools::catalog::DescribeTableOutput {
+            description: catalog.describe_table("messages").unwrap(),
+        };
+        let value = serde_json::to_value(output).unwrap();
+        let table = value.as_object().unwrap();
+        assert_eq!(
+            object_keys(table),
+            BTreeSet::from(["columns", "description", "max_limit", "name", "primary_key"])
+        );
+        assert_eq!(table["name"].as_str(), Some("messages"));
+        assert_eq!(table["max_limit"].as_i64(), Some(200));
+        assert_eq!(table["primary_key"], serde_json::json!(["id"]));
+        let columns = table["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), 1);
+        let column = columns[0].as_object().unwrap();
+        assert_eq!(
+            object_keys(column),
+            BTreeSet::from(["filter_operators", "name", "nullable", "type"])
+        );
+        assert_eq!(column["name"].as_str(), Some("id"));
+        assert_eq!(column["type"].as_str(), Some("bigint"));
+        assert_eq!(column["nullable"].as_bool(), Some(false));
+        assert!(column["filter_operators"].as_array().is_some());
     }
 
     #[test]

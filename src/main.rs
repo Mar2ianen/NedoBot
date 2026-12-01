@@ -764,17 +764,22 @@ async fn handle_bot_membership_change(
         can_restrict_members = new.can_restrict_members(),
         "Telegram bot membership changed"
     );
-    if (old.is_present() && !new.is_present())
-        || (old.is_privileged() && !new.is_privileged())
-        || (old.can_delete_messages() && !new.can_delete_messages())
-        || (old.can_restrict_members() && !new.can_restrict_members())
-    {
+    if bot_membership_lost_capabilities(&member) {
         tracing::warn!(
             chat_id,
             "Telegram bot lost capabilities; ingestion or moderation may be unavailable"
         );
     }
     Ok(())
+}
+
+fn bot_membership_lost_capabilities(member: &ChatMemberUpdated) -> bool {
+    let old = &member.old_chat_member.kind;
+    let new = &member.new_chat_member.kind;
+    (old.is_present() && !new.is_present())
+        || (old.is_privileged() && !new.is_privileged())
+        || (old.can_delete_messages() && !new.can_delete_messages())
+        || (old.can_restrict_members() && !new.can_restrict_members())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1017,10 +1022,75 @@ async fn preflight_bot_capabilities(
 #[cfg(test)]
 mod tests {
     use super::{
-        PrivacyPolicy, privacy_mode_blocks_group_messages, privacy_patch_required,
-        reconcile_group_privacy,
+        ChatMemberUpdated, PrivacyPolicy, bot_membership_lost_capabilities,
+        privacy_mode_blocks_group_messages, privacy_patch_required, reconcile_group_privacy,
     };
     use teloxide::types::{Update, UpdateKind};
+
+    fn bot_membership_update(old: serde_json::Value, new: serde_json::Value) -> ChatMemberUpdated {
+        let update: Update = serde_json::from_value(serde_json::json!({
+            "update_id": 9001,
+            "my_chat_member": {
+                "chat": {"id": -1001000000001_i64, "type": "supergroup"},
+                "from": {"id": 900000001, "is_bot": false, "first_name": "Fixture"},
+                "date": 1700000000,
+                "old_chat_member": old,
+                "new_chat_member": new
+            }
+        }))
+        .unwrap();
+        let UpdateKind::MyChatMember(member) = update.kind else {
+            panic!("expected MyChatMember update fixture")
+        };
+        member
+    }
+
+    fn member_status(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "status": status,
+            "user": {"id": 900000002, "is_bot": true, "first_name": "Bot"}
+        })
+    }
+
+    fn administrator(can_delete_messages: bool, can_restrict_members: bool) -> serde_json::Value {
+        serde_json::json!({
+            "status": "administrator",
+            "user": {"id": 900000002, "is_bot": true, "first_name": "Bot"},
+            "can_be_edited": false,
+            "is_anonymous": false,
+            "can_manage_chat": true,
+            "can_delete_messages": can_delete_messages,
+            "can_manage_video_chats": false,
+            "can_restrict_members": can_restrict_members,
+            "can_promote_members": false,
+            "can_change_info": false,
+            "can_invite_users": false,
+            "can_post_stories": false,
+            "can_edit_stories": false,
+            "can_delete_stories": false,
+            "can_post_messages": false,
+            "can_edit_messages": false,
+            "can_pin_messages": false,
+            "can_manage_topics": false
+        })
+    }
+
+    #[test]
+    fn my_chat_member_warning_tracks_each_lost_bot_capability() {
+        let transitions = [
+            (member_status("member"), member_status("left"), true),
+            (administrator(true, true), member_status("member"), true),
+            (administrator(true, true), administrator(false, true), true),
+            (administrator(true, true), administrator(true, false), true),
+            (member_status("member"), administrator(true, true), false),
+            (administrator(true, true), administrator(true, true), false),
+        ];
+
+        for (old, new, expected) in transitions {
+            let update = bot_membership_update(old, new);
+            assert_eq!(bot_membership_lost_capabilities(&update), expected);
+        }
+    }
 
     #[test]
     fn synthetic_update_shapes_cover_hidden_links_edits_bots_and_anonymous_senders() {

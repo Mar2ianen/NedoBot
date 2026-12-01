@@ -2,8 +2,9 @@ use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
 use super::types::{
-    ChatInteraction, ChatMediaAttachment, ChatMessage, ChatUserProfile, MessageMatch,
-    MessageSearchPage, MessageSearchRequest, RecentMessagesRequest, SemanticSearchConfig,
+    ChatInteraction, ChatMediaAttachment, ChatMediaFlags, ChatMediaPage, ChatMessage,
+    ChatUserProfile, MAX_CHAT_MEDIA_PAGE_SIZE, MessageMatch, MessageSearchPage,
+    MessageSearchRequest, RecentMessagesRequest, SemanticSearchConfig,
 };
 
 use crate::features::memory::embedding::{
@@ -11,9 +12,18 @@ use crate::features::memory::embedding::{
 };
 
 const MAX_QUERY_CHARS: usize = 240;
-const MAX_RESULT_LIMIT: i64 = 50;
+pub(crate) const MAX_RESULT_LIMIT: i64 = 50;
 pub(crate) const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_CONTEXT_MESSAGES: i64 = 5;
+
+fn bounded_context_window(value: i64) -> i32 {
+    value.clamp(0, MAX_CONTEXT_MESSAGES) as i32
+}
+
+#[cfg(feature = "mcp-http-fuzz")]
+pub fn fuzz_bounded_context_window(value: i64) -> i32 {
+    bounded_context_window(value)
+}
 const MAX_MESSAGE_PREVIEW_CHARS: usize = 4_096;
 // Семантические кандидаты — приблизительная подсказка, а не второй полный
 // набор совпадений. Слабые cosine-совпадения не должны раздувать total_count.
@@ -27,30 +37,160 @@ pub async fn message_media(
     chat_id: i64,
     message_id: i32,
 ) -> anyhow::Result<Vec<ChatMediaAttachment>> {
-    Ok(sqlx::query_as::<_, ChatMediaAttachment>(
-        r#"
-        select message_id, media_kind, file_id, file_size, file_name
-        from mcp_private.telegram_media
-        where chat_id = $1 and message_id = $2
-        order by case media_kind when 'photo' then 0 else 1 end
-        limit 1
-        "#,
+    let target_group = sqlx::query_scalar::<_, Option<String>>(
+        "select media_group_id from mcp_private.telegram_media where chat_id = $1 and message_id = $2 limit 1",
     )
     .bind(chat_id)
     .bind(message_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(target_group) = target_group else {
+        return Ok(Vec::new());
+    };
+
+    let message_ids = if let Some(media_group_id) = target_group {
+        sqlx::query_scalar::<_, i32>(
+            "select message_id from mcp_private.telegram_media_group_members where chat_id = $1 and media_group_id = $2 order by message_id",
+        )
+        .bind(chat_id)
+        .bind(media_group_id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        vec![message_id]
+    };
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    Ok(sqlx::query_as::<_, ChatMediaAttachment>(
+        r#"
+        select media.message_id, media.media_kind, media.file_id,
+               media.file_size, media.file_name, media.mime_type
+        from unnest($2::integer[]) as selected(message_id)
+        cross join lateral mcp_private.telegram_media_for_message($1, selected.message_id) media
+        order by media.message_id,
+                 case media.media_kind when 'photo' then 0 else 1 end,
+                 media.media_kind
+        "#,
+    )
+    .bind(chat_id)
+    .bind(message_ids)
     .fetch_all(pool)
     .await?)
+}
+
+pub async fn message_media_page(
+    pool: &PgPool,
+    chat_id: i64,
+    message_id: i32,
+    offset: i64,
+    limit: i64,
+) -> anyhow::Result<ChatMediaPage> {
+    anyhow::ensure!(offset >= 0, "media page offset must be non-negative");
+    anyhow::ensure!(
+        (1..=MAX_CHAT_MEDIA_PAGE_SIZE as i64).contains(&limit),
+        "media page limit must be between 1 and {MAX_CHAT_MEDIA_PAGE_SIZE}"
+    );
+    let target_group = sqlx::query_scalar::<_, Option<String>>(
+        "select media_group_id from mcp_private.telegram_media where chat_id = $1 and message_id = $2 limit 1",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(target_group) = target_group else {
+        return Ok(ChatMediaPage {
+            attachments: Vec::new(),
+            total_count: 0,
+        });
+    };
+
+    let (total_count, attachments) = if let Some(media_group_id) = target_group {
+        let total_count = sqlx::query_scalar::<_, i64>(
+            r#"
+            select count(*)::bigint
+            from mcp_private.telegram_media_group_members members
+            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
+            where members.chat_id = $1 and members.media_group_id = $2
+            "#,
+        )
+        .bind(chat_id)
+        .bind(&media_group_id)
+        .fetch_one(pool)
+        .await?;
+        let attachments = sqlx::query_as::<_, ChatMediaAttachment>(
+            r#"
+            select media.message_id, media.media_kind, media.file_id,
+                   media.file_size, media.file_name, media.mime_type
+            from mcp_private.telegram_media_group_members members
+            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
+            where members.chat_id = $1 and members.media_group_id = $2
+            order by media.message_id,
+                     case media.media_kind when 'photo' then 0 else 1 end,
+                     media.media_kind
+            limit $3 offset $4
+            "#,
+        )
+        .bind(chat_id)
+        .bind(media_group_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        (total_count, attachments)
+    } else {
+        let total_count = sqlx::query_scalar::<_, i64>(
+            "select count(*)::bigint from mcp_private.telegram_media_for_message($1, $2)",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_one(pool)
+        .await?;
+        let attachments = sqlx::query_as::<_, ChatMediaAttachment>(
+            r#"
+            select message_id, media_kind, file_id, file_size, file_name, mime_type
+            from mcp_private.telegram_media_for_message($1, $2)
+            order by case media_kind when 'photo' then 0 else 1 end, media_kind
+            limit $3 offset $4
+            "#,
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        (total_count, attachments)
+    };
+
+    Ok(ChatMediaPage {
+        attachments,
+        total_count,
+    })
 }
 
 #[derive(FromRow)]
 struct MessageRow {
     message_id: i32,
     user_id: Option<i64>,
+    via_bot_id: Option<i64>,
     author: String,
     author_username: Option<String>,
     is_forwarded: bool,
     forwarded_from: Option<String>,
     text: String,
+    has_photo: bool,
+    has_video: bool,
+    has_document: bool,
+    has_audio: bool,
+    has_voice: bool,
+    has_sticker: bool,
+    has_animation: bool,
+    has_video_note: bool,
+    has_live_photo: bool,
+    #[sqlx(default)]
+    transcription: Option<String>,
     reply_to_message_id: Option<i32>,
     created_at: DateTime<Utc>,
     relevance: f32,
@@ -60,11 +200,22 @@ struct MessageRow {
 struct SearchPageRow {
     message_id: Option<i32>,
     user_id: Option<i64>,
+    via_bot_id: Option<i64>,
     author: Option<String>,
     author_username: Option<String>,
     is_forwarded: Option<bool>,
     forwarded_from: Option<String>,
     text: Option<String>,
+    has_photo: Option<bool>,
+    has_video: Option<bool>,
+    has_document: Option<bool>,
+    has_audio: Option<bool>,
+    has_voice: Option<bool>,
+    has_sticker: Option<bool>,
+    has_animation: Option<bool>,
+    has_video_note: Option<bool>,
+    has_live_photo: Option<bool>,
+    transcription: Option<String>,
     reply_to_message_id: Option<i32>,
     created_at: Option<DateTime<Utc>>,
     relevance: Option<f32>,
@@ -75,20 +226,42 @@ struct SearchPageRow {
 struct InteractionRow {
     message_id: i32,
     user_id: Option<i64>,
+    via_bot_id: Option<i64>,
     author: String,
     author_username: Option<String>,
     is_forwarded: bool,
     forwarded_from: Option<String>,
     text: String,
+    has_photo: bool,
+    has_video: bool,
+    has_document: bool,
+    has_audio: bool,
+    has_voice: bool,
+    has_sticker: bool,
+    has_animation: bool,
+    has_video_note: bool,
+    has_live_photo: bool,
+    transcription: Option<String>,
     reply_to_message_id: Option<i32>,
     created_at: DateTime<Utc>,
     replied_to_message_id: Option<i32>,
     replied_to_user_id: Option<i64>,
+    replied_to_via_bot_id: Option<i64>,
     replied_to_author: Option<String>,
     replied_to_username: Option<String>,
     replied_to_is_forwarded: Option<bool>,
     replied_to_forwarded_from: Option<String>,
     replied_to_text: Option<String>,
+    replied_to_has_photo: Option<bool>,
+    replied_to_has_video: Option<bool>,
+    replied_to_has_document: Option<bool>,
+    replied_to_has_audio: Option<bool>,
+    replied_to_has_voice: Option<bool>,
+    replied_to_has_sticker: Option<bool>,
+    replied_to_has_animation: Option<bool>,
+    replied_to_has_video_note: Option<bool>,
+    replied_to_has_live_photo: Option<bool>,
+    replied_to_transcription: Option<String>,
     replied_to_created_at: Option<DateTime<Utc>>,
 }
 
@@ -135,7 +308,6 @@ pub async fn search_messages_with_semantic(
             join mcp_public.telegram_messages m
               on m.chat_id = e.chat_id
              and m.message_id = e.message_id
-            left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
             where e.chat_id = $1
               and e.status = 'ready'
               and e.embedding_model = $27
@@ -145,12 +317,12 @@ pub async fn search_messages_with_semantic(
               and m.spam_marked_at is null
               and (
                   m.user_id is not null
+                  or m.sender_chat_id is not null
                   or ($21::boolean and (
                       coalesce(m.is_forwarded, false)
                       or coalesce(m.is_automatic_forward, false)
                   ))
               )
-              and not coalesce(p.is_bot, false)
               and ($21::boolean or not (
                   coalesce(m.is_forwarded, false)
                   or coalesce(m.is_automatic_forward, false)
@@ -163,7 +335,8 @@ pub async fn search_messages_with_semantic(
               and (
                   $10::boolean is null
                   or (m.has_photo or m.has_video or m.has_document or m.has_audio
-                      or m.has_voice or m.has_sticker or m.has_animation) = $10
+                      or m.has_voice or m.has_sticker or m.has_animation
+                      or m.has_video_note or m.has_live_photo) = $10
               )
               and ($11::boolean is null or m.has_photo = $11)
               and ($12::boolean is null or m.has_video = $12)
@@ -172,6 +345,8 @@ pub async fn search_messages_with_semantic(
               and ($15::boolean is null or m.has_voice = $15)
               and ($16::boolean is null or m.has_sticker = $16)
               and ($17::boolean is null or m.has_animation = $17)
+              and ($30::boolean is null or m.has_video_note = $30)
+              and ($31::boolean is null or m.has_live_photo = $31)
               and ($23::boolean is null or m.is_automatic_forward = $23)
               and ($24::boolean is null or (m.reply_to_message_id is not null) = $24)
               and ($25::boolean is null or m.is_forwarded = $25)
@@ -183,19 +358,22 @@ pub async fn search_messages_with_semantic(
                 m.chat_id,
                 m.message_id
             from mcp_public.telegram_messages m
-            left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+            left join mcp_public.voice_transcription_jobs transcript
+              on transcript.chat_id = m.chat_id
+             and transcript.message_id = m.message_id
+             and transcript.status = 'sent'
             where m.chat_id = $1
-              and m.text is not null
+              and (m.text is not null or transcript.cleaned_text is not null)
               and m.deleted_by_bot_at is null
               and m.spam_marked_at is null
               and (
                   m.user_id is not null
+                  or m.sender_chat_id is not null
                   or ($21::boolean and (
                       coalesce(m.is_forwarded, false)
                       or coalesce(m.is_automatic_forward, false)
                   ))
               )
-              and not coalesce(p.is_bot, false)
               and ($21::boolean or not (
                   coalesce(m.is_forwarded, false)
                   or coalesce(m.is_automatic_forward, false)
@@ -208,7 +386,8 @@ pub async fn search_messages_with_semantic(
               and (
                   $10::boolean is null
                   or (m.has_photo or m.has_video or m.has_document or m.has_audio
-                      or m.has_voice or m.has_sticker or m.has_animation) = $10
+                      or m.has_voice or m.has_sticker or m.has_animation
+                      or m.has_video_note or m.has_live_photo) = $10
               )
               and ($11::boolean is null or m.has_photo = $11)
               and ($12::boolean is null or m.has_video = $12)
@@ -217,17 +396,19 @@ pub async fn search_messages_with_semantic(
               and ($15::boolean is null or m.has_voice = $15)
               and ($16::boolean is null or m.has_sticker = $16)
               and ($17::boolean is null or m.has_animation = $17)
+              and ($30::boolean is null or m.has_video_note = $30)
+              and ($31::boolean is null or m.has_live_photo = $31)
               and ($23::boolean is null or m.is_automatic_forward = $23)
               and ($24::boolean is null or (m.reply_to_message_id is not null) = $24)
               and ($25::boolean is null or m.is_forwarded = $25)
               and (
                   ($20 in ('hybrid', 'full_text', 'any_terms') and (
-                       to_tsvector('russian', coalesce(m.text, '')) @@ websearch_to_tsquery('russian', $2)
-                    or to_tsvector('simple', coalesce(m.text, '')) @@ websearch_to_tsquery('simple', $2)
+                       to_tsvector('russian', concat_ws(' ', m.text, transcript.cleaned_text)) @@ websearch_to_tsquery('russian', $2)
+                    or to_tsvector('simple', concat_ws(' ', m.text, transcript.cleaned_text)) @@ websearch_to_tsquery('simple', $2)
                   ))
-                  or ($20 = 'hybrid' and lower($3) <% lower(m.text))
-                  or ($20 = 'literal' and position(lower($3) in lower(m.text)) > 0)
-                  or ($20 = 'whole_word' and m.text ~* $4)
+                  or ($20 = 'hybrid' and lower($3) <% lower(concat_ws(' ', m.text, transcript.cleaned_text)))
+                  or ($20 = 'literal' and position(lower($3) in lower(concat_ws(' ', m.text, transcript.cleaned_text))) > 0)
+                  or ($20 = 'whole_word' and concat_ws(' ', m.text, transcript.cleaned_text) ~* $4)
               )
             union
             select
@@ -240,6 +421,7 @@ pub async fn search_messages_with_semantic(
             select
                 m.message_id,
                 m.user_id,
+                m.via_bot_id,
                 coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''),
                          nullif(p.username, ''),
                          'Неизвестный пользователь') as author,
@@ -247,25 +429,35 @@ pub async fn search_messages_with_semantic(
                 m.is_forwarded,
                 m.forwarded_from,
                 m.text,
+                coalesce(m.has_photo, false) as has_photo,
+                coalesce(m.has_video, false) as has_video,
+                coalesce(m.has_document, false) as has_document,
+                coalesce(m.has_audio, false) as has_audio,
+                coalesce(m.has_voice, false) as has_voice,
+                coalesce(m.has_sticker, false) as has_sticker,
+                coalesce(m.has_animation, false) as has_animation,
+                coalesce(m.has_video_note, false) as has_video_note,
+                coalesce(m.has_live_photo, false) as has_live_photo,
+                transcript.cleaned_text as transcription,
                 m.reply_to_message_id,
                m.created_at,
                 (
                     case
                         when $20 = 'hybrid' and $26 is not null then
                             least(greatest(
-                                ts_rank_cd(to_tsvector('russian', coalesce(m.text, '')), websearch_to_tsquery('russian', $2)),
-                                ts_rank_cd(to_tsvector('simple', coalesce(m.text, '')), websearch_to_tsquery('simple', $2))
+                                ts_rank_cd(to_tsvector('russian', concat_ws(' ', m.text, transcript.cleaned_text)), websearch_to_tsquery('russian', $2)),
+                                ts_rank_cd(to_tsvector('simple', concat_ws(' ', m.text, transcript.cleaned_text)), websearch_to_tsquery('simple', $2))
                             ), 1.0) * 0.45
                         when $20 in ('full_text', 'any_terms') then greatest(
-                            ts_rank_cd(to_tsvector('russian', coalesce(m.text, '')), websearch_to_tsquery('russian', $2)),
-                            ts_rank_cd(to_tsvector('simple', coalesce(m.text, '')), websearch_to_tsquery('simple', $2))
+                            ts_rank_cd(to_tsvector('russian', concat_ws(' ', m.text, transcript.cleaned_text)), websearch_to_tsquery('russian', $2)),
+                            ts_rank_cd(to_tsvector('simple', concat_ws(' ', m.text, transcript.cleaned_text)), websearch_to_tsquery('simple', $2))
                         )
-                        when $20 = 'literal' and position(lower($3) in lower(m.text)) > 0 then 1.0
-                        when $20 = 'whole_word' and m.text ~* $4 then 1.0
+                        when $20 = 'literal' and position(lower($3) in lower(concat_ws(' ', m.text, transcript.cleaned_text))) > 0 then 1.0
+                        when $20 = 'whole_word' and concat_ws(' ', m.text, transcript.cleaned_text) ~* $4 then 1.0
                         else 0.0
                     end
-                    + case when $20 = 'hybrid' and lower($3) <% lower(m.text)
-                           then greatest(word_similarity(lower($3), lower(m.text)) - 0.6, 0.0) *
+                    + case when $20 = 'hybrid' and lower($3) <% lower(concat_ws(' ', m.text, transcript.cleaned_text))
+                           then greatest(word_similarity(lower($3), lower(concat_ws(' ', m.text, transcript.cleaned_text))) - 0.6, 0.0) *
                                 case when $26 is not null then 0.10 else 0.25 end
                            else 0.0
                       end
@@ -280,6 +472,10 @@ pub async fn search_messages_with_semantic(
               on m.chat_id = candidate.chat_id
              and m.message_id = candidate.message_id
             left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+            left join mcp_public.voice_transcription_jobs transcript
+              on transcript.chat_id = m.chat_id
+             and transcript.message_id = m.message_id
+             and transcript.status = 'sent'
             left join semantic_candidates semantic
               on semantic.chat_id = m.chat_id
              and semantic.message_id = m.message_id
@@ -287,11 +483,22 @@ pub async fn search_messages_with_semantic(
         select
             page.message_id,
             page.user_id,
+            page.via_bot_id,
             page.author,
             page.author_username,
             page.is_forwarded,
             page.forwarded_from,
             page.text,
+            page.has_photo,
+            page.has_video,
+            page.has_document,
+            page.has_audio,
+            page.has_voice,
+            page.has_sticker,
+            page.has_animation,
+            page.has_video_note,
+            page.has_live_photo,
+            page.transcription,
             page.reply_to_message_id,
             page.created_at,
             page.relevance,
@@ -360,6 +567,8 @@ pub async fn search_messages_with_semantic(
     )
     .bind(MAX_SEMANTIC_CANDIDATES)
     .bind(MIN_SEMANTIC_RELEVANCE)
+    .bind(request.has_video_note)
+    .bind(request.has_live_photo)
     .fetch_all(&mut *transaction)
     .await?;
     transaction.commit().await?;
@@ -474,21 +683,24 @@ async fn count_matching_messages(
     sqlx::query_as::<_, (i64, i64)>(
         r#"
         select count(*)::bigint,
-               coalesce(sum(case when $23 then regexp_count(coalesce(m.text, ''), $4, 1, 'i') else 0 end), 0)::bigint
+               coalesce(sum(case when $23 then regexp_count(concat_ws(' ', m.text, transcript.cleaned_text), $4, 1, 'i') else 0 end), 0)::bigint
         from mcp_public.telegram_messages m
-        left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+        left join mcp_public.voice_transcription_jobs transcript
+          on transcript.chat_id = m.chat_id
+         and transcript.message_id = m.message_id
+         and transcript.status = 'sent'
         where m.chat_id = $1
-          and ($3 = '' or m.text is not null)
+          and ($3 = '' or m.text is not null or transcript.cleaned_text is not null)
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
           and (
               m.user_id is not null
+              or m.sender_chat_id is not null
               or ($19::boolean and (
                   coalesce(m.is_forwarded, false)
                   or coalesce(m.is_automatic_forward, false)
               ))
           )
-          and not coalesce(p.is_bot, false)
           and ($19::boolean or not (
               coalesce(m.is_forwarded, false)
               or coalesce(m.is_automatic_forward, false)
@@ -501,7 +713,8 @@ async fn count_matching_messages(
           and (
               $10::boolean is null
                   or (m.has_photo or m.has_video or m.has_document or m.has_audio
-                      or m.has_voice or m.has_sticker or m.has_animation) = $10
+                      or m.has_voice or m.has_sticker or m.has_animation
+                      or m.has_video_note or m.has_live_photo) = $10
           )
           and ($11::boolean is null or m.has_photo = $11)
           and ($12::boolean is null or m.has_video = $12)
@@ -510,18 +723,20 @@ async fn count_matching_messages(
           and ($15::boolean is null or m.has_voice = $15)
           and ($16::boolean is null or m.has_sticker = $16)
           and ($17::boolean is null or m.has_animation = $17)
+          and ($24::boolean is null or m.has_video_note = $24)
+          and ($25::boolean is null or m.has_live_photo = $25)
           and ($20::boolean is null or m.is_automatic_forward = $20)
           and ($21::boolean is null or (m.reply_to_message_id is not null) = $21)
           and ($22::boolean is null or m.is_forwarded = $22)
           and (
               $3 = ''
               or ($18 in ('hybrid', 'full_text', 'any_terms') and (
-                   to_tsvector('russian', coalesce(m.text, '')) @@ websearch_to_tsquery('russian', $2)
-                or to_tsvector('simple', coalesce(m.text, '')) @@ websearch_to_tsquery('simple', $2)
+                   to_tsvector('russian', concat_ws(' ', m.text, transcript.cleaned_text)) @@ websearch_to_tsquery('russian', $2)
+                or to_tsvector('simple', concat_ws(' ', m.text, transcript.cleaned_text)) @@ websearch_to_tsquery('simple', $2)
               ))
-              or ($18 = 'hybrid' and lower($3) <% lower(m.text))
-              or ($18 = 'literal' and position(lower($3) in lower(m.text)) > 0)
-              or ($18 = 'whole_word' and m.text ~* $4)
+              or ($18 = 'hybrid' and lower($3) <% lower(concat_ws(' ', m.text, transcript.cleaned_text)))
+              or ($18 = 'literal' and position(lower($3) in lower(concat_ws(' ', m.text, transcript.cleaned_text))) > 0)
+              or ($18 = 'whole_word' and concat_ws(' ', m.text, transcript.cleaned_text) ~* $4)
           )
         "#,
     )
@@ -548,6 +763,8 @@ async fn count_matching_messages(
     .bind(request.has_reply)
     .bind(request.is_forwarded)
     .bind(count_occurrences)
+    .bind(request.has_video_note)
+    .bind(request.has_live_photo)
     .fetch_one(pool)
     .await
     .map_err(Into::into)
@@ -561,25 +778,40 @@ pub async fn recent_messages(
     let rows = sqlx::query_as::<_, MessageRow>(
         r#"
         select m.message_id, m.user_id,
+               m.via_bot_id,
                coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''), nullif(p.username, ''), 'Неизвестный пользователь') as author,
                nullif(p.username, '') as author_username,
                m.is_forwarded,
                m.forwarded_from,
                coalesce(m.text, '[медиа без текста]') as text,
+               coalesce(m.has_photo, false) as has_photo,
+               coalesce(m.has_video, false) as has_video,
+               coalesce(m.has_document, false) as has_document,
+               coalesce(m.has_audio, false) as has_audio,
+               coalesce(m.has_voice, false) as has_voice,
+               coalesce(m.has_sticker, false) as has_sticker,
+               coalesce(m.has_animation, false) as has_animation,
+               coalesce(m.has_video_note, false) as has_video_note,
+               coalesce(m.has_live_photo, false) as has_live_photo,
+               transcript.cleaned_text as transcription,
                m.reply_to_message_id, m.created_at, 0::real as relevance
         from mcp_public.telegram_messages m
         left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+        left join mcp_public.voice_transcription_jobs transcript
+          on transcript.chat_id = m.chat_id
+         and transcript.message_id = m.message_id
+         and transcript.status = 'sent'
         where m.chat_id = $1
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
           and (
               m.user_id is not null
+              or m.sender_chat_id is not null
               or ($16::boolean and (
                   coalesce(m.is_forwarded, false)
                   or coalesce(m.is_automatic_forward, false)
               ))
           )
-          and not coalesce(p.is_bot, false)
           and ($16::boolean or not (
               coalesce(m.is_forwarded, false)
               or coalesce(m.is_automatic_forward, false)
@@ -588,7 +820,7 @@ pub async fn recent_messages(
           and ($3::timestamptz is null or m.created_at >= $3)
           and ($4::timestamptz is null or m.created_at <= $4)
           and ($5::boolean is null or m.has_links = $5)
-          and ($6::boolean is null or (m.has_photo or m.has_video or m.has_document or m.has_audio or m.has_voice or m.has_sticker or m.has_animation) = $6)
+          and ($6::boolean is null or (m.has_photo or m.has_video or m.has_document or m.has_audio or m.has_voice or m.has_sticker or m.has_animation or m.has_video_note or m.has_live_photo) = $6)
           and ($7::boolean is null or m.has_photo = $7)
           and ($8::boolean is null or m.has_video = $8)
           and ($9::boolean is null or m.has_document = $9)
@@ -596,6 +828,8 @@ pub async fn recent_messages(
           and ($11::boolean is null or m.has_voice = $11)
           and ($12::boolean is null or m.has_sticker = $12)
           and ($13::boolean is null or m.has_animation = $13)
+          and ($20::boolean is null or m.has_video_note = $20)
+          and ($21::boolean is null or m.has_live_photo = $21)
           and ($17::boolean is null or m.is_automatic_forward = $17)
           and ($18::boolean is null or (m.reply_to_message_id is not null) = $18)
           and ($19::boolean is null or m.is_forwarded = $19)
@@ -626,6 +860,8 @@ pub async fn recent_messages(
     .bind(request.is_automatic_forward)
     .bind(request.has_reply)
     .bind(request.is_forwarded)
+    .bind(request.has_video_note)
+    .bind(request.has_live_photo)
     .fetch_all(pool)
     .await?;
     Ok(map_rows(chat_id, rows))
@@ -643,6 +879,7 @@ pub async fn message_context(
         select
             m.message_id,
             m.user_id,
+            m.via_bot_id,
             coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''),
                      nullif(p.username, ''),
                      'Неизвестный пользователь') as author,
@@ -650,11 +887,25 @@ pub async fn message_context(
             m.is_forwarded,
             m.forwarded_from,
             coalesce(m.text, '[медиа без текста]') as text,
+            coalesce(m.has_photo, false) as has_photo,
+            coalesce(m.has_video, false) as has_video,
+            coalesce(m.has_document, false) as has_document,
+            coalesce(m.has_audio, false) as has_audio,
+            coalesce(m.has_voice, false) as has_voice,
+            coalesce(m.has_sticker, false) as has_sticker,
+            coalesce(m.has_animation, false) as has_animation,
+            coalesce(m.has_video_note, false) as has_video_note,
+            coalesce(m.has_live_photo, false) as has_live_photo,
+            transcript.cleaned_text as transcription,
             m.reply_to_message_id,
             m.created_at,
             0::real as relevance
         from mcp_public.telegram_messages m
         left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+        left join mcp_public.voice_transcription_jobs transcript
+          on transcript.chat_id = m.chat_id
+         and transcript.message_id = m.message_id
+         and transcript.status = 'sent'
         where m.chat_id = $1
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
@@ -664,8 +915,8 @@ pub async fn message_context(
     )
     .bind(chat_id)
     .bind(message_id)
-    .bind(before.clamp(0, MAX_CONTEXT_MESSAGES) as i32)
-    .bind(after.clamp(0, MAX_CONTEXT_MESSAGES) as i32)
+    .bind(bounded_context_window(before))
+    .bind(bounded_context_window(after))
     .fetch_all(pool)
     .await?;
 
@@ -679,28 +930,61 @@ pub async fn reply_thread(
 ) -> anyhow::Result<Vec<ChatMessage>> {
     let rows = sqlx::query_as::<_, MessageRow>(r#"
         with recursive ancestors as (
-            select m.message_id, m.user_id, m.text, m.reply_to_message_id, m.created_at,
-                   m.is_forwarded, m.forwarded_from, 0 as depth
+            select m.message_id, m.user_id, m.via_bot_id, m.text, m.reply_to_message_id, m.created_at,
+                   m.is_forwarded, m.forwarded_from,
+                   coalesce(m.has_photo, false) as has_photo,
+                   coalesce(m.has_video, false) as has_video,
+                   coalesce(m.has_document, false) as has_document,
+                   coalesce(m.has_audio, false) as has_audio,
+                   coalesce(m.has_voice, false) as has_voice,
+                   coalesce(m.has_sticker, false) as has_sticker,
+                   coalesce(m.has_animation, false) as has_animation,
+                   coalesce(m.has_video_note, false) as has_video_note,
+                   coalesce(m.has_live_photo, false) as has_live_photo,
+                   0 as depth
             from mcp_public.telegram_messages m
             where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null
             union all
-            select parent.message_id, parent.user_id, parent.text, parent.reply_to_message_id,
-                   parent.created_at, parent.is_forwarded, parent.forwarded_from, ancestors.depth + 1
+            select parent.message_id, parent.user_id, parent.via_bot_id, parent.text, parent.reply_to_message_id,
+                   parent.created_at, parent.is_forwarded, parent.forwarded_from,
+                   coalesce(parent.has_photo, false), coalesce(parent.has_video, false),
+                   coalesce(parent.has_document, false), coalesce(parent.has_audio, false),
+                   coalesce(parent.has_voice, false), coalesce(parent.has_sticker, false),
+                   coalesce(parent.has_animation, false), coalesce(parent.has_video_note, false),
+                   coalesce(parent.has_live_photo, false), ancestors.depth + 1
             from mcp_public.telegram_messages parent join ancestors on ancestors.reply_to_message_id = parent.message_id
             where parent.chat_id = $1 and ancestors.depth < 5 and parent.deleted_by_bot_at is null and parent.spam_marked_at is null
         ), descendants as (
-            select m.message_id, m.user_id, m.text, m.reply_to_message_id, m.created_at,
-                   m.is_forwarded, m.forwarded_from, 0 as depth
+            select m.message_id, m.user_id, m.via_bot_id, m.text, m.reply_to_message_id, m.created_at,
+                   m.is_forwarded, m.forwarded_from,
+                   coalesce(m.has_photo, false) as has_photo,
+                   coalesce(m.has_video, false) as has_video,
+                   coalesce(m.has_document, false) as has_document,
+                   coalesce(m.has_audio, false) as has_audio,
+                   coalesce(m.has_voice, false) as has_voice,
+                   coalesce(m.has_sticker, false) as has_sticker,
+                   coalesce(m.has_animation, false) as has_animation,
+                   coalesce(m.has_video_note, false) as has_video_note,
+                   coalesce(m.has_live_photo, false) as has_live_photo,
+                   0 as depth
             from mcp_public.telegram_messages m
             where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null
             union all
-            select child.message_id, child.user_id, child.text, child.reply_to_message_id,
-                   child.created_at, child.is_forwarded, child.forwarded_from, descendants.depth + 1
+            select child.message_id, child.user_id, child.via_bot_id, child.text, child.reply_to_message_id,
+                   child.created_at, child.is_forwarded, child.forwarded_from,
+                   coalesce(child.has_photo, false), coalesce(child.has_video, false),
+                   coalesce(child.has_document, false), coalesce(child.has_audio, false),
+                   coalesce(child.has_voice, false), coalesce(child.has_sticker, false),
+                   coalesce(child.has_animation, false), coalesce(child.has_video_note, false),
+                   coalesce(child.has_live_photo, false), descendants.depth + 1
             from descendants
             join lateral (
-                select candidate.message_id, candidate.user_id, candidate.text,
+                select candidate.message_id, candidate.user_id, candidate.via_bot_id, candidate.text,
                        candidate.reply_to_message_id, candidate.created_at,
-                       candidate.is_forwarded, candidate.forwarded_from
+                       candidate.is_forwarded, candidate.forwarded_from,
+                       candidate.has_photo, candidate.has_video, candidate.has_document,
+                       candidate.has_audio, candidate.has_voice, candidate.has_sticker,
+                       candidate.has_animation, candidate.has_video_note, candidate.has_live_photo
                 from mcp_public.telegram_messages candidate
                 where candidate.chat_id = $1
                   and candidate.reply_to_message_id = descendants.message_id
@@ -711,18 +995,38 @@ pub async fn reply_thread(
             ) child on true
             where descendants.depth < 3
         ), thread as (
-            select message_id, user_id, text, reply_to_message_id, created_at,
-                   is_forwarded, forwarded_from from ancestors
+            select message_id, user_id, via_bot_id, text, reply_to_message_id, created_at,
+                   is_forwarded, forwarded_from, has_photo, has_video, has_document,
+                   has_audio, has_voice, has_sticker, has_animation, has_video_note,
+                   has_live_photo from ancestors
             union
-            select message_id, user_id, text, reply_to_message_id, created_at,
-                   is_forwarded, forwarded_from from descendants
+            select message_id, user_id, via_bot_id, text, reply_to_message_id, created_at,
+                   is_forwarded, forwarded_from, has_photo, has_video, has_document,
+                   has_audio, has_voice, has_sticker, has_animation, has_video_note,
+                   has_live_photo from descendants
         )
-        select thread.message_id, thread.user_id, coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''), nullif(p.username, ''), 'Неизвестный пользователь') as author,
+        select thread.message_id, thread.user_id, thread.via_bot_id, coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''), nullif(p.username, ''), 'Неизвестный пользователь') as author,
                nullif(p.username, '') as author_username,
                thread.is_forwarded,
                thread.forwarded_from,
-               coalesce(thread.text, '[медиа без текста]') as text, thread.reply_to_message_id, thread.created_at, 0::real as relevance
-        from thread left join mcp_public.telegram_user_profiles p on p.telegram_user_id = thread.user_id
+               coalesce(thread.text, '[медиа без текста]') as text,
+               thread.has_photo,
+               thread.has_video,
+               thread.has_document,
+               thread.has_audio,
+               thread.has_voice,
+               thread.has_sticker,
+               thread.has_animation,
+               thread.has_video_note,
+               thread.has_live_photo,
+               transcript.cleaned_text as transcription,
+               thread.reply_to_message_id, thread.created_at, 0::real as relevance
+        from thread
+        left join mcp_public.telegram_user_profiles p on p.telegram_user_id = thread.user_id
+        left join mcp_public.voice_transcription_jobs transcript
+          on transcript.chat_id = $1
+         and transcript.message_id = thread.message_id
+         and transcript.status = 'sent'
         order by thread.created_at asc, thread.message_id asc
         limit 20
     "#).bind(chat_id).bind(message_id).fetch_all(pool).await?;
@@ -739,27 +1043,57 @@ pub async fn user_interactions(
     let rows = sqlx::query_as::<_, InteractionRow>(
         r#"
         select m.message_id, m.user_id,
+               m.via_bot_id,
                coalesce(nullif(concat_ws(' ', p.first_name, p.last_name), ''),
                         nullif(p.username, ''), 'Неизвестный пользователь') as author,
                nullif(p.username, '') as author_username,
                m.is_forwarded,
                m.forwarded_from,
                coalesce(m.text, '[медиа без текста]') as text,
+               coalesce(m.has_photo, false) as has_photo,
+               coalesce(m.has_video, false) as has_video,
+               coalesce(m.has_document, false) as has_document,
+               coalesce(m.has_audio, false) as has_audio,
+               coalesce(m.has_voice, false) as has_voice,
+               coalesce(m.has_sticker, false) as has_sticker,
+               coalesce(m.has_animation, false) as has_animation,
+               coalesce(m.has_video_note, false) as has_video_note,
+               coalesce(m.has_live_photo, false) as has_live_photo,
+               message_transcript.cleaned_text as transcription,
                m.reply_to_message_id, m.created_at,
                replied.message_id as replied_to_message_id,
                replied.user_id as replied_to_user_id,
+               replied.via_bot_id as replied_to_via_bot_id,
                coalesce(nullif(concat_ws(' ', replied_profile.first_name, replied_profile.last_name), ''),
                         nullif(replied_profile.username, ''), 'Неизвестный пользователь') as replied_to_author,
                nullif(replied_profile.username, '') as replied_to_username,
                replied.is_forwarded as replied_to_is_forwarded,
                replied.forwarded_from as replied_to_forwarded_from,
                coalesce(replied.text, '[медиа без текста]') as replied_to_text,
+               replied.has_photo as replied_to_has_photo,
+               replied.has_video as replied_to_has_video,
+               replied.has_document as replied_to_has_document,
+               replied.has_audio as replied_to_has_audio,
+               replied.has_voice as replied_to_has_voice,
+               replied.has_sticker as replied_to_has_sticker,
+               replied.has_animation as replied_to_has_animation,
+               replied.has_video_note as replied_to_has_video_note,
+               replied.has_live_photo as replied_to_has_live_photo,
+               replied_transcript.cleaned_text as replied_to_transcription,
                replied.created_at as replied_to_created_at
         from mcp_public.telegram_messages m
         left join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id
+        left join mcp_public.voice_transcription_jobs message_transcript
+          on message_transcript.chat_id = m.chat_id
+         and message_transcript.message_id = m.message_id
+         and message_transcript.status = 'sent'
         left join mcp_public.telegram_messages replied
           on replied.chat_id = m.chat_id and replied.message_id = m.reply_to_message_id
         left join mcp_public.telegram_user_profiles replied_profile on replied_profile.telegram_user_id = replied.user_id
+        left join mcp_public.voice_transcription_jobs replied_transcript
+          on replied_transcript.chat_id = replied.chat_id
+         and replied_transcript.message_id = replied.message_id
+         and replied_transcript.status = 'sent'
         where m.chat_id = $1
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
@@ -785,12 +1119,28 @@ pub async fn user_interactions(
                 relevance: 0,
                 message_id: row.message_id,
                 user_id: row.user_id,
+                via_bot_id: row.via_bot_id,
                 author_name: author_name.clone(),
                 author: author_name,
                 author_url: author_url(row.author_username.as_deref()),
                 is_forwarded: row.is_forwarded,
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
+                rich_message: None,
+                media: media_flags([
+                    Some(row.has_photo),
+                    Some(row.has_video),
+                    Some(row.has_document),
+                    Some(row.has_audio),
+                    Some(row.has_voice),
+                    Some(row.has_sticker),
+                    Some(row.has_animation),
+                    Some(row.has_video_note),
+                    Some(row.has_live_photo),
+                ]),
+                transcription: row
+                    .transcription
+                    .map(|text| first_chars(&text, MAX_MESSAGE_PREVIEW_CHARS)),
                 reply_to_message_id: row.reply_to_message_id,
                 created_at: row.created_at.to_rfc3339(),
             };
@@ -804,6 +1154,7 @@ pub async fn user_interactions(
                     relevance: 0,
                     message_id,
                     user_id: row.replied_to_user_id,
+                    via_bot_id: row.replied_to_via_bot_id,
                     author_name: author_name.clone(),
                     author: author_name,
                     author_url: author_url(row.replied_to_username.as_deref()),
@@ -815,6 +1166,21 @@ pub async fn user_interactions(
                             .unwrap_or("[медиа без текста]"),
                         MAX_MESSAGE_PREVIEW_CHARS,
                     ),
+                    rich_message: None,
+                    media: media_flags([
+                        row.replied_to_has_photo,
+                        row.replied_to_has_video,
+                        row.replied_to_has_document,
+                        row.replied_to_has_audio,
+                        row.replied_to_has_voice,
+                        row.replied_to_has_sticker,
+                        row.replied_to_has_animation,
+                        row.replied_to_has_video_note,
+                        row.replied_to_has_live_photo,
+                    ]),
+                    transcription: row
+                        .replied_to_transcription
+                        .map(|text| first_chars(&text, MAX_MESSAGE_PREVIEW_CHARS)),
                     reply_to_message_id: None,
                     created_at: row
                         .replied_to_created_at
@@ -926,12 +1292,31 @@ fn map_search_page_rows(chat_id: i64, rows: Vec<SearchPageRow>) -> (i64, Vec<Cha
                 relevance: (row.relevance? * 1000.0).round() as i32,
                 message_id: row.message_id?,
                 user_id: row.user_id,
+                via_bot_id: row.via_bot_id,
                 author_name: author_name.clone(),
                 author: author_name,
                 author_url: author_url(row.author_username.as_deref()),
                 is_forwarded: row.is_forwarded.unwrap_or(false),
                 forwarded_from: row.forwarded_from,
-                text: first_chars(&row.text?, MAX_MESSAGE_PREVIEW_CHARS),
+                text: first_chars(
+                    row.text.as_deref().unwrap_or("[медиа без текста]"),
+                    MAX_MESSAGE_PREVIEW_CHARS,
+                ),
+                rich_message: None,
+                media: media_flags([
+                    row.has_photo,
+                    row.has_video,
+                    row.has_document,
+                    row.has_audio,
+                    row.has_voice,
+                    row.has_sticker,
+                    row.has_animation,
+                    row.has_video_note,
+                    row.has_live_photo,
+                ]),
+                transcription: row
+                    .transcription
+                    .map(|text| first_chars(&text, MAX_MESSAGE_PREVIEW_CHARS)),
                 reply_to_message_id: row.reply_to_message_id,
                 created_at: row.created_at?.to_rfc3339(),
             })
@@ -950,12 +1335,28 @@ fn map_rows(chat_id: i64, rows: Vec<MessageRow>) -> Vec<ChatMessage> {
                 relevance: (row.relevance * 1000.0).round() as i32,
                 message_id: row.message_id,
                 user_id: row.user_id,
+                via_bot_id: row.via_bot_id,
                 author_name: author_name.clone(),
                 author: author_name,
                 author_url: author_url(row.author_username.as_deref()),
                 is_forwarded: row.is_forwarded,
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
+                rich_message: None,
+                media: media_flags([
+                    Some(row.has_photo),
+                    Some(row.has_video),
+                    Some(row.has_document),
+                    Some(row.has_audio),
+                    Some(row.has_voice),
+                    Some(row.has_sticker),
+                    Some(row.has_animation),
+                    Some(row.has_video_note),
+                    Some(row.has_live_photo),
+                ]),
+                transcription: row
+                    .transcription
+                    .map(|text| first_chars(&text, MAX_MESSAGE_PREVIEW_CHARS)),
                 reply_to_message_id: row.reply_to_message_id,
                 created_at: row.created_at.to_rfc3339(),
             }
@@ -965,6 +1366,32 @@ fn map_rows(chat_id: i64, rows: Vec<MessageRow>) -> Vec<ChatMessage> {
 
 pub fn source_id(message_id: i32) -> String {
     format!("chat:{message_id}")
+}
+
+fn media_flags(
+    [
+        photo,
+        video,
+        document,
+        audio,
+        voice,
+        sticker,
+        animation,
+        video_note,
+        live_photo,
+    ]: [Option<bool>; 9],
+) -> ChatMediaFlags {
+    ChatMediaFlags {
+        photo: photo.unwrap_or(false),
+        video: video.unwrap_or(false),
+        document: document.unwrap_or(false),
+        audio: audio.unwrap_or(false),
+        voice: voice.unwrap_or(false),
+        sticker: sticker.unwrap_or(false),
+        animation: animation.unwrap_or(false),
+        video_note: video_note.unwrap_or(false),
+        live_photo: live_photo.unwrap_or(false),
+    }
 }
 
 pub fn message_url(chat_id: i64, message_id: i32) -> Option<String> {
@@ -1002,8 +1429,38 @@ fn first_chars(text: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
+mod transcription_preview_tests {
+    use super::{MAX_MESSAGE_PREVIEW_CHARS, first_chars};
+
+    #[test]
+    fn transcription_preview_caps_unicode_and_marks_truncation() {
+        let text = format!("{}конец", "я".repeat(MAX_MESSAGE_PREVIEW_CHARS));
+        let preview = first_chars(&text, MAX_MESSAGE_PREVIEW_CHARS);
+
+        assert_eq!(preview.chars().count(), MAX_MESSAGE_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains("конец"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_context_window_clamps_negative_and_extreme_values() {
+        for (input, expected) in [
+            (i64::MIN, 0),
+            (-1, 0),
+            (0, 0),
+            (1, 1),
+            (MAX_CONTEXT_MESSAGES, MAX_CONTEXT_MESSAGES as i32),
+            (MAX_CONTEXT_MESSAGES + 1, MAX_CONTEXT_MESSAGES as i32),
+            (i64::MAX, MAX_CONTEXT_MESSAGES as i32),
+        ] {
+            assert_eq!(bounded_context_window(input), expected);
+        }
+    }
 
     #[test]
     fn message_url_accepts_supergroup_id() {
@@ -1071,5 +1528,87 @@ mod tests {
         );
         assert_eq!(page_metadata(10_002, 10_000, 1), (true, None, true));
         assert_eq!(page_metadata(3, 0, 1), (true, Some(1), false));
+    }
+
+    #[test]
+    fn chat_read_mapping_keeps_author_page_and_transcript_fields() {
+        let created_at = Utc::now();
+        assert_eq!(page_metadata(3, 3, 0), (false, None, false));
+        assert_eq!(page_metadata(10_000, 10_000, 0), (false, None, false));
+        assert_eq!(
+            page_metadata(10_001, 10_000, 0),
+            (true, Some(10_000), false)
+        );
+        assert_eq!(page_metadata(10_001, 10_000, 1), (false, None, false));
+        assert_eq!(page_metadata(10_002, 10_000, 1), (true, None, true));
+        let (total_count, messages) = map_search_page_rows(
+            -1001932061163,
+            vec![SearchPageRow {
+                message_id: Some(42),
+                user_id: Some(7),
+                via_bot_id: Some(99),
+                author: Some("Voice sender".to_owned()),
+                author_username: None,
+                is_forwarded: Some(false),
+                forwarded_from: None,
+                text: None,
+                has_photo: Some(false),
+                has_video: Some(false),
+                has_document: Some(false),
+                has_audio: Some(false),
+                has_voice: Some(false),
+                has_sticker: Some(false),
+                has_animation: Some(false),
+                has_video_note: Some(false),
+                has_live_photo: Some(false),
+                transcription: Some("распознанная речь".to_owned()),
+                reply_to_message_id: None,
+                created_at: Some(created_at),
+                relevance: Some(0.42),
+                total_count: 1,
+            }],
+        );
+
+        assert_eq!(total_count, 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id, 42);
+        assert_eq!(messages[0].user_id, Some(7));
+        assert_eq!(messages[0].via_bot_id, Some(99));
+        assert_eq!(messages[0].relevance, 420);
+        assert_eq!(messages[0].text, "[медиа без текста]");
+        assert_eq!(
+            messages[0].transcription.as_deref(),
+            Some("распознанная речь")
+        );
+
+        let recent = map_rows(
+            -1001932061163,
+            vec![MessageRow {
+                message_id: 43,
+                user_id: Some(8),
+                via_bot_id: Some(100),
+                author: "User".to_owned(),
+                author_username: None,
+                is_forwarded: false,
+                forwarded_from: None,
+                text: "via bot".to_owned(),
+                has_photo: false,
+                has_video: false,
+                has_document: false,
+                has_audio: false,
+                has_voice: false,
+                has_sticker: false,
+                has_animation: false,
+                has_video_note: false,
+                has_live_photo: false,
+                transcription: None,
+                reply_to_message_id: None,
+                created_at,
+                relevance: 0.75,
+            }],
+        );
+        assert_eq!(recent[0].user_id, Some(8));
+        assert_eq!(recent[0].via_bot_id, Some(100));
+        assert_eq!(recent[0].relevance, 750);
     }
 }

@@ -1,5 +1,5 @@
 version = 2
-generated_at = "2026-07-17T18:14:36.178064522+00:00"
+generated_at = "2026-11-29T06:18:25.047827988+00:00"
 source_schema = "public"
 public_schema = "mcp_public"
 
@@ -11,7 +11,7 @@ source_channel_id = -1001575496091
 [tables.admin_events]
 description = "Проверенная публичная проекция admin_events"
 primary_key = ["id"]
-approximate_rows = 3
+approximate_rows = 624000
 
 [tables.admin_events.columns.created_at]
 pg_type = "timestamp with time zone"
@@ -40,7 +40,7 @@ nullable = true
 [tables.ask_runs]
 description = "Публичные запуски /ask"
 primary_key = ["id"]
-approximate_rows = 1
+approximate_rows = 190080
 
 [tables.ask_runs.columns.answer_markdown]
 pg_type = "text"
@@ -105,7 +105,7 @@ nullable = true
 [tables.ask_tool_calls]
 description = "Безопасный аудит вызовов /ask"
 primary_key = ["id"]
-approximate_rows = 1
+approximate_rows = 742080
 
 [tables.ask_tool_calls.columns.arguments]
 pg_type = "jsonb"
@@ -150,7 +150,7 @@ nullable = true
 [tables.llm_generations]
 description = "Проверенная публичная проекция llm_generations"
 primary_key = ["id"]
-approximate_rows = 193
+approximate_rows = 1190400
 
 [tables.llm_generations.columns.attempts]
 pg_type = "jsonb"
@@ -192,18 +192,18 @@ nullable = true
 pg_type = "text"
 nullable = true
 
-[tables.llm_generations.columns.used_search_result_id]
-pg_type = "integer"
-nullable = true
-
 [tables.llm_generations.columns.used_chat_message_ids]
 pg_type = "integer[]"
+nullable = true
+
+[tables.llm_generations.columns.used_search_result_id]
+pg_type = "integer"
 nullable = true
 
 [tables.post_comment_jobs]
 description = "Проверенная публичная проекция post_comment_jobs"
 primary_key = ["id"]
-approximate_rows = 197
+approximate_rows = 1604160
 
 [tables.post_comment_jobs.columns.bot_comment_message_id]
 pg_type = "integer"
@@ -252,7 +252,7 @@ nullable = true
 [tables.post_history_entries]
 description = "Атомарные RAG-карточки публичных постов без исходного текста и embedding"
 primary_key = ["id"]
-approximate_rows = 1
+approximate_rows = 976320
 
 [tables.post_history_entries.columns.created_at]
 pg_type = "timestamp with time zone"
@@ -321,7 +321,7 @@ nullable = true
 [tables.search_runs]
 description = "Проверенная публичная проекция search_runs"
 primary_key = ["id"]
-approximate_rows = 107
+approximate_rows = 2630400
 
 [tables.search_runs.columns.created_at]
 pg_type = "timestamp with time zone"
@@ -358,7 +358,7 @@ nullable = true
 [tables.telegram_chat_member_events]
 description = "Проверенная публичная проекция telegram_chat_member_events"
 primary_key = ["id"]
-approximate_rows = 2
+approximate_rows = 547200
 
 [tables.telegram_chat_member_events.columns.actor_user_id]
 pg_type = "bigint"
@@ -402,14 +402,14 @@ primary_key = [
     "chat_id",
     "telegram_user_id",
 ]
-approximate_rows = 133
-
-[tables.telegram_chat_member_snapshots.columns.chat_id]
-pg_type = "bigint"
-nullable = true
+approximate_rows = 177600
 
 [tables.telegram_chat_member_snapshots.columns.admin_title]
 pg_type = "text"
+nullable = true
+
+[tables.telegram_chat_member_snapshots.columns.chat_id]
+pg_type = "bigint"
 nullable = true
 
 [tables.telegram_chat_member_snapshots.columns.is_admin]
@@ -435,7 +435,7 @@ nullable = true
 [tables.telegram_chat_notes]
 description = "Проверенная публичная проекция telegram_chat_notes"
 primary_key = ["id"]
-approximate_rows = 3
+approximate_rows = 528000
 
 [tables.telegram_chat_notes.columns.chat_id]
 pg_type = "bigint"
@@ -474,12 +474,12 @@ pg_type = "text"
 nullable = true
 
 [tables.telegram_chat_users]
-description = "Участники и статистика публичного чата"
+description = "Участники и статистика instance nedonews"
 primary_key = [
     "chat_id",
     "telegram_user_id",
 ]
-approximate_rows = 3238
+approximate_rows = 3639360
 
 [tables.telegram_chat_users.columns.chat_id]
 pg_type = "bigint"
@@ -608,7 +608,7 @@ nullable = true
 [tables.telegram_message_edits]
 description = "Проверенная публичная проекция telegram_message_edits"
 primary_key = ["id"]
-approximate_rows = 639
+approximate_rows = 9689280
 
 [tables.telegram_message_edits.columns.chat_id]
 pg_type = "bigint"
@@ -648,7 +648,7 @@ primary_key = [
     "chat_id",
     "message_id",
 ]
-approximate_rows = 66149
+approximate_rows = 69862080
 
 [tables.telegram_message_reaction_counts.columns.chat_id]
 pg_type = "bigint"
@@ -677,7 +677,7 @@ nullable = true
 [tables.telegram_message_reactions]
 description = "Проверенная публичная проекция telegram_message_reactions"
 primary_key = ["id"]
-approximate_rows = 91676
+approximate_rows = 88008960
 
 [tables.telegram_message_reactions.columns.actor_chat_id]
 pg_type = "bigint"
@@ -716,12 +716,12 @@ pg_type = "bigint"
 nullable = true
 
 [tables.telegram_messages]
-description = "Сообщения публичного НедоNews Chat"
+description = "Сообщения публичного чата instance nedonews"
 primary_key = [
     "chat_id",
     "message_id",
 ]
-approximate_rows = 398485
+approximate_rows = 2148259
 
 [tables.telegram_messages.columns.chat_id]
 pg_type = "bigint"
@@ -771,6 +771,10 @@ nullable = true
 pg_type = "boolean"
 nullable = true
 
+[tables.telegram_messages.columns.has_live_photo]
+pg_type = "boolean"
+nullable = true
+
 [tables.telegram_messages.columns.has_photo]
 pg_type = "boolean"
 nullable = true
@@ -780,6 +784,10 @@ pg_type = "boolean"
 nullable = true
 
 [tables.telegram_messages.columns.has_video]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.has_video_note]
 pg_type = "boolean"
 nullable = true
 
@@ -843,6 +851,62 @@ nullable = true
 pg_type = "text"
 nullable = true
 
+[tables.telegram_messages.columns.telegram_caption_entities]
+pg_type = "jsonb"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_allows_multiple_answers]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_allows_revoting]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_description]
+pg_type = "text"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_description_entities]
+pg_type = "jsonb"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_has_media]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_is_anonymous]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_is_closed]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_members_only]
+pg_type = "boolean"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_question]
+pg_type = "text"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_question_entities]
+pg_type = "jsonb"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_total_voter_count]
+pg_type = "bigint"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_poll_type]
+pg_type = "text"
+nullable = true
+
+[tables.telegram_messages.columns.telegram_text_entities]
+pg_type = "jsonb"
+nullable = true
+
 [tables.telegram_messages.columns.text]
 pg_type = "text"
 nullable = true
@@ -865,7 +929,7 @@ primary_key = [
     "chat_id",
     "telegram_user_id",
 ]
-approximate_rows = 3187
+approximate_rows = 3633600
 
 [tables.telegram_new_user_profile_audits.columns.account_seen_age_sec]
 pg_type = "bigint"
@@ -1179,12 +1243,12 @@ nullable = true
 pg_type = "jsonb"
 nullable = true
 
-[tables.telegram_new_user_profile_audits.columns.risk_signal_breakdown]
-pg_type = "jsonb"
-nullable = true
-
 [tables.telegram_new_user_profile_audits.columns.risk_score]
 pg_type = "integer"
+nullable = true
+
+[tables.telegram_new_user_profile_audits.columns.risk_signal_breakdown]
+pg_type = "jsonb"
 nullable = true
 
 [tables.telegram_new_user_profile_audits.columns.telegram_user_id]
@@ -1247,13 +1311,43 @@ nullable = true
 pg_type = "bigint"
 nullable = true
 
+[tables.telegram_poll_options]
+description = "Безопасные варианты опросов instance nedonews"
+primary_key = [
+    "chat_id",
+    "message_id",
+    "option_index",
+]
+approximate_rows = 1074200
+
+[tables.telegram_poll_options.columns.chat_id]
+pg_type = "bigint"
+nullable = true
+
+[tables.telegram_poll_options.columns.message_id]
+pg_type = "integer"
+nullable = true
+
+[tables.telegram_poll_options.columns.option_index]
+pg_type = "integer"
+nullable = true
+
+[tables.telegram_poll_options.columns.option_text]
+pg_type = "text"
+nullable = true
+
+[tables.telegram_poll_options.columns.option_text_entities]
+pg_type = "jsonb"
+nullable = true
+
+[tables.telegram_poll_options.columns.voter_count]
+pg_type = "bigint"
+nullable = true
+
 [tables.telegram_profile_identity_observations]
 description = "Проверенная публичная проекция telegram_profile_identity_observations"
-primary_key = [
-    "telegram_user_id",
-    "snapshot_key",
-]
-approximate_rows = 450
+primary_key = ["observation_id"]
+approximate_rows = 215
 
 [tables.telegram_profile_identity_observations.columns.display_name_normalized]
 pg_type = "text"
@@ -1265,6 +1359,10 @@ nullable = true
 
 [tables.telegram_profile_identity_observations.columns.last_seen_at]
 pg_type = "timestamp with time zone"
+nullable = true
+
+[tables.telegram_profile_identity_observations.columns.observation_id]
+pg_type = "bigint"
 nullable = true
 
 [tables.telegram_profile_identity_observations.columns.profile_photo_file_unique_id]
@@ -1286,7 +1384,7 @@ nullable = true
 [tables.telegram_user_notes]
 description = "Проверенная публичная проекция telegram_user_notes"
 primary_key = ["id"]
-approximate_rows = 2
+approximate_rows = 960
 
 [tables.telegram_user_notes.columns.chat_id]
 pg_type = "bigint"
@@ -1335,7 +1433,7 @@ nullable = true
 [tables.telegram_user_profiles]
 description = "Проверенная публичная проекция telegram_user_profiles"
 primary_key = ["telegram_user_id"]
-approximate_rows = 3040
+approximate_rows = 3642240
 
 [tables.telegram_user_profiles.columns.bio]
 pg_type = "text"
@@ -1452,7 +1550,7 @@ nullable = true
 [tables.voice_transcription_jobs]
 description = "Расшифровки голосовых публичного чата"
 primary_key = ["id"]
-approximate_rows = 22
+approximate_rows = 117120
 
 [tables.voice_transcription_jobs.columns.asr_model]
 pg_type = "text"

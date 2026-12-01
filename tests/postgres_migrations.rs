@@ -5036,6 +5036,60 @@ async fn assert_clean_database_migrations(pool: &PgPool) {
         Some("mcp_public.telegram_messages")
     );
 
+    let public_message_media_flags: Vec<String> = query_scalar(
+        r#"
+        select column_name
+        from information_schema.columns
+        where table_schema = 'mcp_public'
+          and table_name = 'telegram_messages'
+          and column_name = any($1)
+        order by column_name
+        "#,
+    )
+    .bind(vec!["has_live_photo", "has_video_note"])
+    .fetch_all(pool)
+    .await
+    .expect("public media-kind flag lookup must succeed");
+    assert_eq!(
+        public_message_media_flags,
+        vec!["has_live_photo", "has_video_note"],
+        "reviewed video-note and LivePhoto flags must be public"
+    );
+
+    let identity_observation_key_contract: bool = query_scalar(
+        r#"
+        select exists (
+            select 1
+            from information_schema.columns c
+            where c.table_schema = 'public'
+              and c.table_name = 'telegram_profile_identity_observations'
+              and c.column_name = 'observation_id'
+              and c.is_identity = 'YES'
+        ) and exists (
+            select 1
+            from pg_index i
+            join pg_class t on t.oid = i.indrelid
+            join pg_attribute a on a.attrelid = t.oid and a.attnum = any(i.indkey)
+            where t.oid = 'public.telegram_profile_identity_observations'::regclass
+              and i.indisunique
+              and a.attname = 'observation_id'
+        ) and exists (
+            select 1
+            from information_schema.columns
+            where table_schema = 'mcp_public'
+              and table_name = 'telegram_profile_identity_observations'
+              and column_name = 'observation_id'
+        )
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("public identity observation key contract lookup must succeed");
+    assert!(
+        identity_observation_key_contract,
+        "sensitive snapshot_key must not be the only public pagination key"
+    );
+
     let spam_reputation_table: Option<String> =
         query_scalar("select to_regclass('public.shared_spam_reputation')::text")
             .fetch_one(pool)
@@ -6763,6 +6817,22 @@ async fn assert_mcp_readonly_role_permissions(
         scope_match,
         "scope-check function must match configured scope"
     );
+    let media_lookup_granted: bool = query_scalar(
+        "select has_function_privilege('nedobot_mcp_ro', 'mcp_private.telegram_media_for_message(bigint,integer)', 'EXECUTE')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .expect("media lookup function privilege check must succeed");
+    assert!(
+        media_lookup_granted,
+        "read-only MCP role must execute the scoped media lookup function"
+    );
+    let _: i64 =
+        query_scalar("select count(*) from mcp_private.telegram_media_for_message($1, -1)")
+            .bind(discussion_chat_id)
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read-only MCP role must resolve media through the private view");
 
     let base_table_read = query_scalar::<_, i64>("select count(*) from public.telegram_messages")
         .fetch_one(&mut *connection)
@@ -6921,6 +6991,8 @@ async fn assert_chat_search_quality_path(pool: &PgPool) {
         has_voice: None,
         has_sticker: None,
         has_animation: None,
+        has_video_note: None,
+        has_live_photo: None,
         match_mode: MessageMatch::Hybrid,
         sort: MessageSort::Relevance,
         limit: 10,
@@ -7046,6 +7118,501 @@ async fn assert_chat_search_quality_path(pool: &PgPool) {
     .await
     .expect("generic media count must execute through the production read service");
     assert_eq!(any_media_count, 2);
+
+    // Exhaustively compare the production query path with an in-memory oracle
+    // over every tri-state combination of visibility, reply, and media filters.
+    // These rows exist only in the disposable integration database.
+    let oracle_marker = format!("mcp differential oracle {suffix}");
+    let oracle_base_id = 9_800_000 + suffix;
+    let oracle_user_base = 19_800_000 + i64::from(suffix);
+    let mut oracle_rows = Vec::with_capacity(32);
+    for bits in 0_u8..32 {
+        let is_automatic_forward = bits & 1 != 0;
+        let is_forwarded = bits & 2 != 0;
+        let has_reply = bits & 4 != 0;
+        let has_photo = bits & 8 != 0;
+        let has_video_note = bits & 16 != 0;
+        let message_id = oracle_base_id + i32::from(bits);
+        let reply_to_message_id = has_reply.then_some(message_id - 1);
+        query(
+            r#"
+            insert into telegram_messages
+                (chat_id, message_id, user_id, is_automatic_forward, is_forwarded,
+                 reply_to_message_id, has_photo, raw_json, text)
+            values (
+                $1, $2, $3, $4, $5, $6, $7,
+                case when $8 then jsonb_build_object('video_note', '{}'::jsonb) else '{}'::jsonb end,
+                $9
+            )
+            "#,
+        )
+        .bind(-1001932061163_i64)
+        .bind(message_id)
+        .bind(oracle_user_base + i64::from(bits))
+        .bind(is_automatic_forward)
+        .bind(is_forwarded)
+        .bind(reply_to_message_id)
+        .bind(has_photo)
+        .bind(has_video_note)
+        .bind(&oracle_marker)
+        .execute(pool)
+        .await
+        .expect("differential MCP fixture must be inserted into the disposable database");
+        oracle_rows.push((
+            message_id,
+            is_automatic_forward,
+            is_forwarded,
+            has_reply,
+            has_photo || has_video_note,
+            has_photo,
+            has_video_note,
+        ));
+    }
+
+    let tri_state = |digit: usize| match digit {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    };
+    for combination in 0..3_usize.pow(6) {
+        let mut digits = combination;
+        let mut next_filter = || {
+            let value = tri_state(digits % 3);
+            digits /= 3;
+            value
+        };
+        let is_automatic_forward = next_filter();
+        let is_forwarded = next_filter();
+        let has_reply = next_filter();
+        let has_media = next_filter();
+        let has_photo = next_filter();
+        let has_video_note = next_filter();
+        for include_forwards in [false, true] {
+            let request = MessageSearchRequest {
+                query: oracle_marker.clone(),
+                user_id: None,
+                date_from: None,
+                date_to: None,
+                reply_to_message_id: None,
+                is_automatic_forward,
+                is_forwarded,
+                has_reply,
+                has_links: None,
+                has_media,
+                has_photo,
+                has_video: None,
+                has_document: None,
+                has_audio: None,
+                has_voice: None,
+                has_sticker: None,
+                has_animation: None,
+                has_video_note,
+                has_live_photo: None,
+                match_mode: MessageMatch::Literal,
+                sort: MessageSort::Oldest,
+                limit: 100,
+                offset: 0,
+                include_forwards,
+            };
+            let expected = oracle_rows
+                .iter()
+                .filter(|(_, automatic, forwarded, ..)| {
+                    include_forwards || (!automatic && !forwarded)
+                })
+                .filter(|(_, automatic, _, _, _, _, _)| {
+                    is_automatic_forward.is_none_or(|value| *automatic == value)
+                })
+                .filter(|(_, _, forwarded, _, _, _, _)| {
+                    is_forwarded.is_none_or(|value| *forwarded == value)
+                })
+                .filter(|(_, _, _, replied, _, _, _)| {
+                    has_reply.is_none_or(|value| *replied == value)
+                })
+                .filter(|(_, _, _, _, media, _, _)| has_media.is_none_or(|value| *media == value))
+                .filter(|(_, _, _, _, _, photo, _)| has_photo.is_none_or(|value| *photo == value))
+                .filter(|(_, _, _, _, _, _, video_note)| {
+                    has_video_note.is_none_or(|value| *video_note == value)
+                })
+                .map(|(message_id, ..)| *message_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            let page = chat_read_service::search_messages(pool, -1001932061163, &request)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "generated MCP search case {combination}, include_forwards={include_forwards} failed: {error}"
+                    )
+                });
+            let actual = page
+                .messages
+                .iter()
+                .map(|message| message.message_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                actual, expected,
+                "search result diverged from independent oracle for generated MCP case {combination}, include_forwards={include_forwards}"
+            );
+            assert_eq!(
+                page.total_count,
+                expected.len() as i64,
+                "search count diverged from independent oracle for generated MCP case {combination}, include_forwards={include_forwards}"
+            );
+            if combination % 17 == 0 {
+                let count = chat_read_service::count_messages(
+                    pool,
+                    -1001932061163,
+                    &request,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "generated MCP count case {combination}, include_forwards={include_forwards} failed: {error}"
+                    )
+                });
+                assert_eq!(
+                    count,
+                    expected.len() as i64,
+                    "chat.count_messages diverged from independent oracle for generated MCP case {combination}, include_forwards={include_forwards}"
+                );
+            }
+        }
+    }
+
+    // Keep Unicode literal-search semantics separate from the SQL predicate:
+    // Rust's case-folded substring oracle is evaluated over the fixture values.
+    let unicode_cases = [
+        ("accent_casefold", "CAFÉ", "café"),
+        ("nfd_exact", "cafe\u{301}", "cafe\u{301}"),
+        ("nfd_vs_nfc", "cafe\u{301}", "café"),
+        ("zwj_emoji", "👩‍💻", "👩‍💻"),
+        ("zero_width", "alpha\u{200b}omega", "\u{200b}"),
+        ("bidi_control", "left\u{202e}right", "\u{202e}"),
+        ("variation_selector", "❤️", "❤️"),
+        ("non_bmp", "𝄞", "𝄞"),
+    ];
+    let mut unicode_rows = Vec::with_capacity(unicode_cases.len());
+    for (index, (label, stored_fragment, query_fragment)) in unicode_cases.into_iter().enumerate() {
+        let message_id = oracle_base_id + 1_000 + index as i32;
+        let marker = format!("mcp-unicode-{suffix}-{label}");
+        let text = format!("{marker} {stored_fragment}");
+        query(
+            "insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, $4)",
+        )
+        .bind(-1001932061163_i64)
+        .bind(message_id)
+        .bind(oracle_user_base + 1_000 + index as i64)
+        .bind(&text)
+        .execute(pool)
+        .await
+        .expect("Unicode differential fixture must be inserted into the disposable database");
+        unicode_rows.push((message_id, text, format!("{marker} {query_fragment}")));
+    }
+    for (message_id, _text, search_query) in &unicode_rows {
+        let expected = unicode_rows
+            .iter()
+            .filter(|(_, body, _)| body.to_lowercase().contains(&search_query.to_lowercase()))
+            .map(|(message_id, _, _)| *message_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let request = MessageSearchRequest {
+            query: search_query.clone(),
+            match_mode: MessageMatch::Literal,
+            sort: MessageSort::Oldest,
+            include_forwards: false,
+            limit: 20,
+            ..request.clone()
+        };
+        let page = chat_read_service::search_messages(pool, -1001932061163, &request)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("Unicode literal search for {message_id} failed: {error}")
+            });
+        let actual = page
+            .messages
+            .iter()
+            .map(|message| message.message_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual, expected,
+            "Unicode literal search must match the independent case-folded substring oracle for fixture message {message_id}"
+        );
+        assert_eq!(page.total_count, expected.len() as i64);
+        let count = chat_read_service::count_messages(pool, -1001932061163, &request)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("Unicode literal count for {message_id} failed: {error}")
+            });
+        assert_eq!(count, expected.len() as i64);
+    }
+
+    // Telegram entities annotate the original text; they must not replace it
+    // with markup or make private text-link/user payloads searchable.
+    let entity_cases = [
+        (
+            "custom_emoji",
+            format!("mcp-entity-{suffix} 🚀 launch now"),
+            "🚀",
+            serde_json::json!({"type": "custom_emoji", "custom_emoji_id": "987654321"}),
+        ),
+        (
+            "text_link",
+            format!("mcp-entity-{suffix} docs open today"),
+            "docs",
+            serde_json::json!({"type": "text_link", "url": "https://private.invalid/hidden-target"}),
+        ),
+        (
+            "text_mention",
+            format!("mcp-entity-{suffix} Alice joined"),
+            "Alice",
+            serde_json::json!({"type": "text_mention", "user": {"id": oracle_user_base + 2_000, "is_bot": false, "first_name": "Alice"}}),
+        ),
+        (
+            "bold",
+            format!("mcp-entity-{suffix} visibleword remains"),
+            "visibleword",
+            serde_json::json!({"type": "bold"}),
+        ),
+    ];
+    let mut entity_rows = Vec::with_capacity(entity_cases.len());
+    for (index, (label, text, target, mut entity)) in entity_cases.into_iter().enumerate() {
+        let start = text
+            .find(target)
+            .expect("entity target must occur in its source text");
+        let entity_object = entity
+            .as_object_mut()
+            .expect("generated entity metadata must be an object");
+        entity_object.insert(
+            "offset".into(),
+            serde_json::json!(text[..start].encode_utf16().count()),
+        );
+        entity_object.insert(
+            "length".into(),
+            serde_json::json!(target.encode_utf16().count()),
+        );
+        let message_id = oracle_base_id + 2_000 + index as i32;
+        query(
+            "insert into telegram_messages (chat_id, message_id, user_id, text, raw_json) values ($1, $2, $3, $4, $5)",
+        )
+        .bind(-1001932061163_i64)
+        .bind(message_id)
+        .bind(oracle_user_base + 2_000 + index as i64)
+        .bind(&text)
+        .bind(serde_json::json!({"entities": [entity]}))
+        .execute(pool)
+        .await
+        .expect("entity search fixture must be inserted");
+        entity_rows.push((label, message_id, text, target.to_owned()));
+    }
+
+    for (label, message_id, text, target) in &entity_rows {
+        let query_text = format!("mcp-entity-{suffix} {target}");
+        let expected = entity_rows
+            .iter()
+            .filter(|(_, _, body, _)| body.to_lowercase().contains(&query_text.to_lowercase()))
+            .map(|(_, id, _, _)| *id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let entity_request = MessageSearchRequest {
+            query: query_text.clone(),
+            match_mode: MessageMatch::Literal,
+            sort: MessageSort::Oldest,
+            include_forwards: false,
+            limit: 20,
+            ..request.clone()
+        };
+        let page = chat_read_service::search_messages(pool, -1001932061163, &entity_request)
+            .await
+            .unwrap_or_else(|error| panic!("{label} entity search failed: {error}"));
+        let actual = page
+            .messages
+            .iter()
+            .map(|message| message.message_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual, expected,
+            "{label} search must match the source-text oracle"
+        );
+        assert_eq!(page.total_count, expected.len() as i64);
+        assert_eq!(
+            page.messages
+                .iter()
+                .find(|message| message.message_id == *message_id)
+                .map(|message| message.text.as_str()),
+            Some(text.as_str()),
+            "{label} must remain plain source text in chat results"
+        );
+    }
+
+    let whole_word_request = MessageSearchRequest {
+        query: "visibleword".into(),
+        match_mode: MessageMatch::WholeWord,
+        sort: MessageSort::Oldest,
+        include_forwards: false,
+        limit: 20,
+        ..request.clone()
+    };
+    let whole_word_page =
+        chat_read_service::search_messages(pool, -1001932061163, &whole_word_request)
+            .await
+            .expect("whole-word search across a bold entity must execute");
+    assert_eq!(
+        whole_word_page
+            .messages
+            .iter()
+            .map(|message| message.message_id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [entity_rows[3].1].into_iter().collect()
+    );
+
+    let private_link_query = format!("mcp-entity-{suffix} https://private.invalid/hidden-target");
+    let private_link_count = chat_read_service::count_messages(
+        pool,
+        -1001932061163,
+        &MessageSearchRequest {
+            query: private_link_query,
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        },
+    )
+    .await
+    .expect("private text-link target search must execute");
+    assert_eq!(
+        private_link_count, 0,
+        "text-link target URL is not message text"
+    );
+
+    let projected_link_entities: serde_json::Value = query_scalar(
+        "select telegram_text_entities from mcp_public.telegram_messages where chat_id = $1 and message_id = $2",
+    )
+    .bind(-1001932061163_i64)
+    .bind(entity_rows[1].1)
+    .fetch_one(pool)
+    .await
+    .expect("public text-link entity projection must be queryable");
+    let link_text = &entity_rows[1].2;
+    let docs_start = link_text
+        .find("docs")
+        .expect("text_link target must occur in its source text");
+    assert_eq!(projected_link_entities[0]["type"], "text_link");
+    assert_eq!(
+        projected_link_entities[0]["offset"].as_u64(),
+        Some(link_text[..docs_start].encode_utf16().count() as u64)
+    );
+    assert_eq!(projected_link_entities[0]["length"].as_u64(), Some(4));
+    assert!(
+        projected_link_entities[0].get("url").is_none(),
+        "private text-link target must not be in the public entity projection"
+    );
+
+    let edited_message_id = oracle_base_id + 3_000;
+    let edited_user_id = oracle_user_base + 3_000;
+    let before_edit = format!("mcp-live-edit-{suffix} before");
+    let after_edit = format!("mcp-live-edit-{suffix} after");
+    query(
+        "insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, $4)",
+    )
+    .bind(-1001932061163_i64)
+    .bind(edited_message_id)
+    .bind(edited_user_id)
+    .bind(&before_edit)
+    .execute(pool)
+    .await
+    .expect("message edit fixture must be inserted");
+    let before_edit_count = chat_read_service::count_messages(
+        pool,
+        -1001932061163,
+        &MessageSearchRequest {
+            query: before_edit.clone(),
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        },
+    )
+    .await
+    .expect("pre-edit search must execute");
+    assert_eq!(before_edit_count, 1);
+    query("update telegram_messages set text = $3 where chat_id = $1 and message_id = $2")
+        .bind(-1001932061163_i64)
+        .bind(edited_message_id)
+        .bind(&after_edit)
+        .execute(pool)
+        .await
+        .expect("message edit must be applied between reads");
+    let after_edit_page = chat_read_service::search_messages(
+        pool,
+        -1001932061163,
+        &MessageSearchRequest {
+            query: after_edit.clone(),
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        },
+    )
+    .await
+    .expect("post-edit search must execute");
+    assert_eq!(after_edit_page.total_count, 1);
+    assert_eq!(after_edit_page.messages[0].message_id, edited_message_id);
+    assert_eq!(after_edit_page.messages[0].text, after_edit);
+
+    let voice_message_id = oracle_base_id + 3_001;
+    let voice_user_id = oracle_user_base + 3_001;
+    let transcript = format!("mcp-live-transcription-{suffix}");
+    query(
+        "insert into telegram_messages (chat_id, message_id, user_id, has_voice) values ($1, $2, $3, true)",
+    )
+    .bind(-1001932061163_i64)
+    .bind(voice_message_id)
+    .bind(voice_user_id)
+    .execute(pool)
+    .await
+    .expect("voice message fixture must be inserted");
+    query(
+        "insert into voice_transcription_jobs (chat_id, message_id, user_id, file_id, media_kind, status) values ($1, $2, $3, $4, 'voice', 'pending')",
+    )
+    .bind(-1001932061163_i64)
+    .bind(voice_message_id)
+    .bind(voice_user_id)
+    .bind(format!("mcp-live-file-{suffix}"))
+    .execute(pool)
+    .await
+    .expect("pending transcription fixture must be inserted");
+    let pending_transcript_count = chat_read_service::count_messages(
+        pool,
+        -1001932061163,
+        &MessageSearchRequest {
+            query: transcript.clone(),
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        },
+    )
+    .await
+    .expect("pending transcription search must execute");
+    assert_eq!(pending_transcript_count, 0);
+    query(
+        "update voice_transcription_jobs set status = 'sent', raw_transcript = $3, cleaned_text = $3 where chat_id = $1 and message_id = $2",
+    )
+    .bind(-1001932061163_i64)
+    .bind(voice_message_id)
+    .bind(&transcript)
+    .execute(pool)
+    .await
+    .expect("sent transcription must become visible between reads");
+    let sent_transcript_page = chat_read_service::search_messages(
+        pool,
+        -1001932061163,
+        &MessageSearchRequest {
+            query: transcript.clone(),
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        },
+    )
+    .await
+    .expect("sent transcription search must execute");
+    assert_eq!(sent_transcript_page.total_count, 1);
+    assert_eq!(
+        sent_transcript_page.messages[0].message_id,
+        voice_message_id
+    );
+    assert_eq!(sent_transcript_page.messages[0].text, "[медиа без текста]");
+    assert_eq!(
+        sent_transcript_page.messages[0].transcription.as_deref(),
+        Some(transcript.as_str())
+    );
 
     let fuzzy_page = chat_read_service::search_messages(
         pool,
@@ -7304,6 +7871,8 @@ async fn assert_rich_backfill_and_exact_word_counts(pool: &PgPool) {
         has_voice: None,
         has_sticker: None,
         has_animation: None,
+        has_video_note: None,
+        has_live_photo: None,
         match_mode: MessageMatch::WholeWord,
         sort: MessageSort::Relevance,
         limit: 10,
@@ -7491,6 +8060,20 @@ async fn assert_semantic_search_uses_embeddings_without_freshness_decay(pool: &P
     .expect("semantic media-filter fixtures must be inserted");
     query(
         r#"
+        insert into telegram_messages (chat_id, message_id, user_id, text, raw_json)
+        values
+            ($1, $2 + 4, $3 + 4, 'semantic video note filter fixture', '{"video_note":{"file_id":"fixture-video-note"}}'::jsonb),
+            ($1, $2 + 5, $3 + 5, 'semantic live photo filter fixture', '{"live_photo":{"file_id":"fixture-live-photo"}}'::jsonb)
+        "#,
+    )
+    .bind(-1001932061163_i64)
+    .bind(message_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("video-note and live-photo filter fixtures must be inserted");
+    query(
+        r#"
         insert into telegram_message_embeddings_gemma2
             (chat_id, message_id, embedding, embedding_model, status)
         values
@@ -7545,6 +8128,8 @@ async fn assert_semantic_search_uses_embeddings_without_freshness_decay(pool: &P
         has_voice: None,
         has_sticker: None,
         has_animation: None,
+        has_video_note: None,
+        has_live_photo: None,
         match_mode: MessageMatch::Hybrid,
         sort: MessageSort::Relevance,
         limit: 10,
@@ -7581,6 +8166,8 @@ async fn assert_semantic_search_uses_embeddings_without_freshness_decay(pool: &P
             has_voice: flags.0,
             has_sticker: flags.1,
             has_animation: flags.2,
+            has_video_note: None,
+            has_live_photo: None,
             ..request.clone()
         };
         let scoped_page = chat_read_service::search_messages_with_semantic(
@@ -7595,6 +8182,41 @@ async fn assert_semantic_search_uses_embeddings_without_freshness_decay(pool: &P
         if expected_count == 1 {
             assert_eq!(scoped_page.messages[0].user_id, Some(user_id + user_offset));
         }
+    }
+    for (user_offset, query_text, request_flag, expected_message_id) in [
+        (
+            4_i64,
+            "semantic video note filter fixture",
+            (Some(true), None),
+            message_id + 4,
+        ),
+        (
+            5_i64,
+            "semantic live photo filter fixture",
+            (None, Some(true)),
+            message_id + 5,
+        ),
+    ] {
+        let typed_request = MessageSearchRequest {
+            query: query_text.into(),
+            user_id: Some(user_id + user_offset),
+            has_media: Some(true),
+            has_video_note: request_flag.0,
+            has_live_photo: request_flag.1,
+            match_mode: MessageMatch::Literal,
+            ..request.clone()
+        };
+        let page = chat_read_service::search_messages(pool, -1001932061163, &typed_request)
+            .await
+            .expect("new file media kinds must participate in exact search filters");
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.messages[0].message_id, expected_message_id);
+        assert_eq!(
+            chat_read_service::count_messages(pool, -1001932061163, &typed_request)
+                .await
+                .expect("new file media kinds must participate in count filters"),
+            1
+        );
     }
     assert_first_comment_context_isolated(
         pool,

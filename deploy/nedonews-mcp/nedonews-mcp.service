@@ -20,6 +20,11 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# yt-dlp inherits the service cgroup policy; block link-local and cloud metadata targets.
+# Loopback remains available for the local embedding service, and private DB ranges may be deployment-specific.
+IPAddressDeny=169.254.0.0/16
+IPAddressDeny=fe80::/10
+IPAddressDeny=fd00:ec2::254/128
 CapabilityBoundingSet=
 AmbientCapabilities=
 
