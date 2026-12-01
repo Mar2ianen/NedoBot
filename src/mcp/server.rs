@@ -170,7 +170,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_media",
-        description = "Возвращает все поддерживаемые медиа из сообщения или его альбома публичного чата как MCP image/resource. Поддерживаются photo, document, video, audio, voice, sticker, animation, video_note и LivePhoto (клип и доступное фото); лимита числа вложений нет, каждое вложение ограничено 5 MiB, каждый запрос к Telegram — 15 секундами. Выполнение инструмента не ограничивается общим HTTP-дедлайном, поэтому большие альбомы могут обрабатываться дольше обычного."
+        description = "Возвращает страницу поддерживаемых медиа из сообщения или его альбома публичного чата как MCP image/resource. Поддерживаются photo, document, video, audio, voice, sticker, animation, video_note и LivePhoto (клип и доступное фото). Передайте offset из next_offset для продолжения; limit от 1 до 4, по умолчанию 2. Каждое вложение ограничено 5 MiB, запрос к Telegram — 15 секундами, весь вызов — 90 секундами."
     )]
     async fn get_media(
         &self,
@@ -631,27 +631,49 @@ mod tests {
             );
             anyhow::ensure!(visible.content.iter().any(|block| matches!(block, rmcp::model::ContentBlock::Image(_))));
 
-            let album = client
-                .call_tool(
-                    CallToolRequestParams::new("chat.get_media")
-                        .with_arguments(serde_json::json!({"message_id": album_message_ids[0]}).as_object().unwrap().clone()),
-                )
-                .await?;
-            anyhow::ensure!(!album.is_error.unwrap_or(false));
-            let album_json = serde_json::to_value(&album)?;
-            let album_blocks = album_json["content"].as_array().context("album tool result must contain MCP content blocks")?;
-            anyhow::ensure!(album_blocks.len() == ALBUM_PHOTO_COUNT * 2, "MCP returned {} album blocks, expected {}", album_blocks.len(), ALBUM_PHOTO_COUNT * 2);
-            anyhow::ensure!(album_blocks.iter().filter(|block| block["type"] == "image").count() == ALBUM_PHOTO_COUNT);
-            anyhow::ensure!(album_blocks.iter().filter(|block| block["type"] == "text").count() == ALBUM_PHOTO_COUNT);
-            anyhow::ensure!(album_blocks.len() % 2 == 0, "album label/image blocks must pair");
-            for (index, pair) in album_blocks.chunks(2).enumerate() {
-                anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
-                anyhow::ensure!(pair[0]["type"] == "text");
-                anyhow::ensure!(pair[0]["text"].as_str().is_some_and(|text| text.contains(&format!("сообщения {}", album_message_ids[index]))));
-                anyhow::ensure!(pair[1]["type"] == "image");
-                anyhow::ensure!(pair[1]["mimeType"] == "image/jpeg");
-                anyhow::ensure!(pair[1]["data"].as_str().is_some_and(|data| !data.is_empty()));
+            let mut offset = 0_u64;
+            let mut received_album_ids = Vec::new();
+            loop {
+                let album = client
+                    .call_tool(
+                        CallToolRequestParams::new("chat.get_media").with_arguments(
+                            serde_json::json!({"message_id": album_message_ids[0], "offset": offset, "limit": media::MAX_MEDIA_PAGE_ATTACHMENTS})
+                                .as_object().unwrap().clone(),
+                        ),
+                    )
+                    .await?;
+                anyhow::ensure!(!album.is_error.unwrap_or(false));
+                let album_json = serde_json::to_value(&album)?;
+                let album_blocks = album_json["content"].as_array().context("album tool result must contain MCP content blocks")?;
+                anyhow::ensure!(album_blocks.len() <= 1 + media::MAX_MEDIA_PAGE_ATTACHMENTS * 2, "media page exceeded its response block budget");
+                let summary = album_blocks.first().and_then(|block| block["text"].as_str()).context("media page summary is missing")?;
+                anyhow::ensure!(summary.contains(&format!("offset={offset}")));
+                anyhow::ensure!(album_blocks.len() >= 1 && (album_blocks.len() - 1) % 2 == 0, "album label/image blocks must pair");
+                for pair in album_blocks[1..].chunks(2) {
+                    anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
+                    anyhow::ensure!(pair[0]["type"] == "text");
+                    let label = pair[0]["text"].as_str().context("media label must be text")?;
+                    let id = album_message_ids.iter().copied().find(|id| label.contains(&format!("сообщения {id}"))).context("page returned an unknown album message")?;
+                    anyhow::ensure!(!received_album_ids.contains(&id), "pagination returned a duplicate album message");
+                    received_album_ids.push(id);
+                    anyhow::ensure!(pair[1]["type"] == "image");
+                    anyhow::ensure!(pair[1]["mimeType"] == "image/jpeg");
+                    anyhow::ensure!(pair[1]["data"].as_str().is_some_and(|data| !data.is_empty()));
+                }
+                if summary.contains("has_more=false") {
+                    break;
+                }
+                let next_offset = summary
+                    .split("next_offset=")
+                    .nth(1)
+                    .and_then(|value| value.split([',', ' ']).next())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .context("next_offset is missing from non-final media page")?;
+                anyhow::ensure!(next_offset > offset, "media pagination must make progress");
+                offset = next_offset;
             }
+            anyhow::ensure!(received_album_ids.len() == ALBUM_PHOTO_COUNT);
+            anyhow::ensure!(received_album_ids == album_message_ids);
 
             for inaccessible_id in [hidden_id, foreign_id] {
                 let result = client
@@ -925,6 +947,10 @@ mod tests {
         ensure!(
             peak_concurrency >= 2,
             "concurrent media clients must overlap at the Bot API"
+        );
+        ensure!(
+            peak_concurrency <= media::MAX_CONCURRENT_MEDIA_REQUESTS,
+            "global media semaphore must cap concurrent media calls"
         );
         latencies.sort_unstable();
         let percentile_ms = |percentile: usize| {

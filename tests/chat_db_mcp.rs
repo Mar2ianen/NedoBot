@@ -8961,6 +8961,29 @@ async fn fixture_media_lookup_returns_all_photos_from_an_album() -> Result<()> {
     ensure!(attachments[PHOTO_COUNT].media_kind == "live_photo");
     ensure!(attachments[PHOTO_COUNT + 1].message_id == live_photo_message_id);
     ensure!(attachments[PHOTO_COUNT + 1].media_kind == "live_photo_photo");
+    let mut paged_attachments = Vec::new();
+    let mut offset = 0_i64;
+    loop {
+        let page = tg_ai_bot_teloxide::features::chat_read_api::service::message_media_page(
+            &pool,
+            chat_id,
+            message_ids[0],
+            offset,
+            7,
+        )
+        .await?;
+        ensure!(page.total_count == attachments.len() as i64);
+        ensure!(page.attachments.len() <= 7);
+        if page.attachments.is_empty() {
+            break;
+        }
+        offset += page.attachments.len() as i64;
+        paged_attachments.extend(page.attachments);
+    }
+    ensure!(
+        paged_attachments == attachments,
+        "paged media lookup must preserve order and include the complete album"
+    );
     for message_id in [
         hidden_message_id,
         deleted_message_id,

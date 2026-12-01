@@ -287,8 +287,8 @@ async fn enforce_request_timeout_with(
     use tokio::time::Instant;
 
     // The body is bounded by RMCP to 64 KiB. Buffering it here lets the
-    // middleware distinguish the one tool whose result size is intentionally
-    // unbounded by photo count; the body is then restored unchanged for RMCP.
+    // middleware enforce one end-to-end deadline from request arrival through
+    // tool execution; the body is then restored unchanged for RMCP.
     let started = Instant::now();
     let (parts, body) = request.into_parts();
     let body = match tokio::time::timeout(timeout, to_bytes(body, MAX_REQUEST_BODY_BYTES + 1)).await
@@ -298,35 +298,15 @@ async fn enforce_request_timeout_with(
         Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let unlimited_media_count = is_get_media_call(&body);
     let request = axum::http::Request::from_parts(parts, Body::from(body));
 
-    // Each Telegram media file has its own 15-second timeout and 5 MiB byte
-    // bound. Applying the aggregate request deadline here would impose a
-    // hidden maximum album size, so let a finite album finish processing.
-    if unlimited_media_count {
-        return next.run(request).await;
-    }
-
-    // For all other MCP calls, the deadline covers body parsing and handler
-    // execution. Request-size enforcement above remains bounded.
+    // The media tool has a bounded page, aggregate byte ceiling, semaphore,
+    // and a shorter tool deadline. This transport deadline still applies to it.
     let remaining = timeout.saturating_sub(started.elapsed());
     match tokio::time::timeout(remaining, next.run(request)).await {
         Ok(response) => response,
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
-}
-
-fn is_get_media_call(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|request| {
-            request.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
-                && request
-                    .pointer("/params/name")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("chat.get_media")
-        })
 }
 
 #[cfg(test)]
@@ -588,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_calls_are_not_cut_off_by_the_aggregate_request_deadline() -> Result<()> {
+    async fn media_calls_are_cut_off_by_the_aggregate_request_deadline() -> Result<()> {
         use axum::{
             body::Body,
             http::{Request, StatusCode},
@@ -617,7 +597,7 @@ mod tests {
                     ))?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         Ok::<(), anyhow::Error>(())
     }
 
