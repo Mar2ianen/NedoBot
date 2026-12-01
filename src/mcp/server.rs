@@ -583,7 +583,8 @@ mod tests {
                     };
                     let mut request = [0_u8; 4096];
                     let _ = stream.read(&mut request)?;
-                    let is_get_file = request_count % 2 == 0;
+                    let request = String::from_utf8_lossy(&request);
+                    let is_get_file = request.contains("/getFile");
                     let body = if is_get_file {
                         r#"{"ok":true,"result":{"file_id":"visible-file","file_unique_id":"visible-unique","file_size":5,"file_path":"photo.jpg"}}"#
                     } else {
