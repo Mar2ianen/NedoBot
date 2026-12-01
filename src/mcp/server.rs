@@ -648,7 +648,10 @@ mod tests {
                 anyhow::ensure!(album_blocks.len() <= 1 + media::MAX_MEDIA_PAGE_ATTACHMENTS * 2, "media page exceeded its response block budget");
                 let summary = album_blocks.first().and_then(|block| block["text"].as_str()).context("media page summary is missing")?;
                 anyhow::ensure!(summary.contains(&format!("offset={offset}")));
-                anyhow::ensure!(album_blocks.len() >= 1 && (album_blocks.len() - 1) % 2 == 0, "album label/image blocks must pair");
+                anyhow::ensure!(
+                    !album_blocks.is_empty() && (album_blocks.len() - 1) % 2 == 0,
+                    "album label/image blocks must pair"
+                );
                 for pair in album_blocks[1..].chunks(2) {
                     anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
                     anyhow::ensure!(pair[0]["type"] == "text");
