@@ -591,8 +591,8 @@ mod tests {
                         request.extend_from_slice(&chunk[..read]);
                     }
                     let is_get_file = request
-                        .windows(b"/getFile".len())
-                        .any(|window| window == b"/getFile");
+                        .windows(b"/getfile".len())
+                        .any(|window| window.eq_ignore_ascii_case(b"/getfile"));
                     let body = if is_get_file {
                         r#"{"ok":true,"result":{"file_id":"visible-file","file_unique_id":"visible-unique","file_size":5,"file_path":"photo.jpg"}}"#
                     } else {
