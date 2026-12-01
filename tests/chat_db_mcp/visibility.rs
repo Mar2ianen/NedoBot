@@ -44,626 +44,762 @@ async fn public_mcp_projects_bot_sender_chat_and_sent_voice_transcript() -> Resu
 
         let fixture = seed_public_message_projection_regression(&database_url).await?;
         let client = McpClient::start(&config).await?;
-        // Scenario phase: verify bot-authored, via-bot, and sender-chat projections.
-        let bot = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.bot_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(bot["total_count"] == 1 && bot["messages"][0]["message_id"] == fixture.bot_message_id);
-        ensure!(
-            bot["messages"][0]["media"]
-                == json!({"photo":false,"video":false,"document":false,"audio":false,"voice":false,"sticker":false,"animation":false,"video_note":false,"live_photo":false})
-        );
-
-        let other_bot = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.other_bot_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(other_bot["total_count"] == 1);
-        ensure!(other_bot["messages"][0]["message_id"] == fixture.other_bot_message_id);
-        ensure!(other_bot["messages"][0]["user_id"] == fixture.other_bot_user_id);
-        ensure!(other_bot["messages"][0]["via_bot_id"].is_null());
-        let other_bot_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"user_id": fixture.other_bot_user_id, "limit": 5}),
-        )
-        .await?;
-        ensure!(other_bot_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.other_bot_message_id
-                    && message["user_id"] == fixture.other_bot_user_id
-                    && message["via_bot_id"].is_null()
-            })
-        }));
-        let other_bot_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.other_bot_message_id}),
-        )
-        .await?;
-        ensure!(other_bot_direct["found"] == true);
-        ensure!(other_bot_direct["message"]["user_id"] == fixture.other_bot_user_id);
-        ensure!(other_bot_direct["message"]["via_bot_id"].is_null());
-        let other_bot_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.other_bot_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(other_bot_context["context"][0]["user_id"] == fixture.other_bot_user_id);
-        ensure!(other_bot_context["context"][0]["via_bot_id"].is_null());
-        let other_bot_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.other_bot_message_id}),
-        )
-        .await?;
-        ensure!(other_bot_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.other_bot_message_id
-                    && message["user_id"] == fixture.other_bot_user_id
-                    && message["via_bot_id"].is_null()
-            })
-        }));
-        let other_bot_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"user_id": fixture.other_bot_user_id}),
-        )
-        .await?;
-        ensure!(other_bot_count["count"] == 1);
-
-        let via_bot = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.via_bot_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(via_bot["total_count"] == 1);
-        ensure!(via_bot["messages"][0]["message_id"] == fixture.via_bot_message_id);
-        ensure!(via_bot["messages"][0]["user_id"] == fixture.via_bot_author_id);
-        ensure!(via_bot["messages"][0]["via_bot_id"] == fixture.other_bot_user_id);
-        let via_bot_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"user_id": fixture.via_bot_author_id}),
-        )
-        .await?;
-        ensure!(via_bot_count["count"] == 1);
-        let via_bot_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"user_id": fixture.via_bot_author_id, "limit": 5}),
-        )
-        .await?;
-        ensure!(via_bot_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.via_bot_message_id
-                && message["user_id"] == fixture.via_bot_author_id
-                && message["via_bot_id"] == fixture.other_bot_user_id)
-        }));
-        let via_bot_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.via_bot_message_id}),
-        )
-        .await?;
-        ensure!(via_bot_direct["found"] == true);
-        ensure!(via_bot_direct["message"]["user_id"] == fixture.via_bot_author_id);
-        ensure!(via_bot_direct["message"]["via_bot_id"] == fixture.other_bot_user_id);
-        let via_bot_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.via_bot_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(via_bot_context["context"][0]["via_bot_id"] == fixture.other_bot_user_id);
-        let via_bot_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.via_bot_message_id}),
-        )
-        .await?;
-        ensure!(via_bot_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.via_bot_message_id
-                && message["user_id"] == fixture.via_bot_author_id
-                && message["via_bot_id"] == fixture.other_bot_user_id)
-        }));
-        let via_bot_interaction = call_object(
-            &client,
-            "chat.get_user_interactions",
-            json!({
-                "first_user_id": fixture.via_bot_reply_author_id,
-                "second_user_id": fixture.via_bot_author_id,
-                "limit": 5
-            }),
-        )
-        .await?;
-        ensure!(via_bot_interaction["interactions"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["replied_to"]["message_id"] == fixture.via_bot_message_id
-                    && item["replied_to"]["user_id"] == fixture.via_bot_author_id
-                    && item["replied_to"]["via_bot_id"] == fixture.other_bot_user_id
-            })
-        }));
-
-        let bot_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"user_id": fixture.bot_user_id}),
-        )
-        .await?;
-        ensure!(bot_count["count"] == 2);
-
+        let via_bot_count = assert_bot_and_via_bot_projections(&client, &fixture).await?;
         let fixture_pool = PgPoolOptions::new()
             .max_connections(1)
             .connect(&database_url)
             .await?;
-        let (via_bot_sql_author, via_bot_sql_id, via_bot_sql_is_bot):
+        let recent =
+            assert_projection_sql_oracle(&client, &fixture, &fixture_pool, &via_bot_count).await?;
+        assert_voice_sender_chat_and_missing_profile(&client, &fixture, fixture_pool, recent)
+            .await?;
+        assert_forward_visibility(&client, &fixture).await?;
+        client.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+async fn assert_bot_and_via_bot_projections(
+    client: &McpClient,
+    fixture: &crate::support::fixtures::PublicProjectionRegression,
+) -> Result<serde_json::Value> {
+    // Scenario phase: verify bot-authored, via-bot, and sender-chat projections.
+    let bot = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.bot_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(bot["total_count"] == 1 && bot["messages"][0]["message_id"] == fixture.bot_message_id);
+    ensure!(
+        bot["messages"][0]["media"]
+            == json!({"photo":false,"video":false,"document":false,"audio":false,"voice":false,"sticker":false,"animation":false,"video_note":false,"live_photo":false})
+    );
+
+    let other_bot = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.other_bot_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(other_bot["total_count"] == 1);
+    ensure!(other_bot["messages"][0]["message_id"] == fixture.other_bot_message_id);
+    ensure!(other_bot["messages"][0]["user_id"] == fixture.other_bot_user_id);
+    ensure!(other_bot["messages"][0]["via_bot_id"].is_null());
+    let other_bot_recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"user_id": fixture.other_bot_user_id, "limit": 5}),
+    )
+    .await?;
+    ensure!(
+        other_bot_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.other_bot_message_id
+                        && message["user_id"] == fixture.other_bot_user_id
+                        && message["via_bot_id"].is_null()
+                })
+            })
+    );
+    let other_bot_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.other_bot_message_id}),
+    )
+    .await?;
+    ensure!(other_bot_direct["found"] == true);
+    ensure!(other_bot_direct["message"]["user_id"] == fixture.other_bot_user_id);
+    ensure!(other_bot_direct["message"]["via_bot_id"].is_null());
+    let other_bot_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.other_bot_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(other_bot_context["context"][0]["user_id"] == fixture.other_bot_user_id);
+    ensure!(other_bot_context["context"][0]["via_bot_id"].is_null());
+    let other_bot_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.other_bot_message_id}),
+    )
+    .await?;
+    ensure!(
+        other_bot_thread["thread"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.other_bot_message_id
+                        && message["user_id"] == fixture.other_bot_user_id
+                        && message["via_bot_id"].is_null()
+                })
+            })
+    );
+    let other_bot_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"user_id": fixture.other_bot_user_id}),
+    )
+    .await?;
+    ensure!(other_bot_count["count"] == 1);
+
+    let via_bot = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.via_bot_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(via_bot["total_count"] == 1);
+    ensure!(via_bot["messages"][0]["message_id"] == fixture.via_bot_message_id);
+    ensure!(via_bot["messages"][0]["user_id"] == fixture.via_bot_author_id);
+    ensure!(via_bot["messages"][0]["via_bot_id"] == fixture.other_bot_user_id);
+    let via_bot_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"user_id": fixture.via_bot_author_id}),
+    )
+    .await?;
+    ensure!(via_bot_count["count"] == 1);
+    let via_bot_recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"user_id": fixture.via_bot_author_id, "limit": 5}),
+    )
+    .await?;
+    ensure!(
+        via_bot_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.via_bot_message_id
+                        && message["user_id"] == fixture.via_bot_author_id
+                        && message["via_bot_id"] == fixture.other_bot_user_id
+                })
+            })
+    );
+    let via_bot_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.via_bot_message_id}),
+    )
+    .await?;
+    ensure!(via_bot_direct["found"] == true);
+    ensure!(via_bot_direct["message"]["user_id"] == fixture.via_bot_author_id);
+    ensure!(via_bot_direct["message"]["via_bot_id"] == fixture.other_bot_user_id);
+    let via_bot_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.via_bot_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(via_bot_context["context"][0]["via_bot_id"] == fixture.other_bot_user_id);
+    let via_bot_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.via_bot_message_id}),
+    )
+    .await?;
+    ensure!(via_bot_thread["thread"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["message_id"] == fixture.via_bot_message_id
+                && message["user_id"] == fixture.via_bot_author_id
+                && message["via_bot_id"] == fixture.other_bot_user_id
+        })
+    }));
+    let via_bot_interaction = call_object(
+        client,
+        "chat.get_user_interactions",
+        json!({
+            "first_user_id": fixture.via_bot_reply_author_id,
+            "second_user_id": fixture.via_bot_author_id,
+            "limit": 5
+        }),
+    )
+    .await?;
+    ensure!(
+        via_bot_interaction["interactions"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["replied_to"]["message_id"] == fixture.via_bot_message_id
+                        && item["replied_to"]["user_id"] == fixture.via_bot_author_id
+                        && item["replied_to"]["via_bot_id"] == fixture.other_bot_user_id
+                })
+            })
+    );
+
+    let bot_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"user_id": fixture.bot_user_id}),
+    )
+    .await?;
+    ensure!(bot_count["count"] == 2);
+    Ok(via_bot_count)
+}
+
+async fn assert_projection_sql_oracle(
+    client: &McpClient,
+    fixture: &crate::support::fixtures::PublicProjectionRegression,
+    fixture_pool: &sqlx::PgPool,
+    via_bot_count: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (via_bot_sql_author, via_bot_sql_id, via_bot_sql_is_bot):
             (Option<i64>, Option<i64>, Option<bool>) = sqlx::query_as(
             "select m.user_id, m.via_bot_id, p.is_bot from mcp_public.telegram_messages m join mcp_public.telegram_user_profiles p on p.telegram_user_id = m.user_id where m.chat_id = -1001932061163 and m.message_id = $1",
         )
         .bind(fixture.via_bot_message_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(via_bot_sql_author == Some(fixture.via_bot_author_id));
-        ensure!(via_bot_sql_id == Some(fixture.other_bot_user_id));
-        ensure!(via_bot_sql_is_bot == Some(false));
-        let via_bot_sql_count: i64 = sqlx::query_scalar(
+    ensure!(via_bot_sql_author == Some(fixture.via_bot_author_id));
+    ensure!(via_bot_sql_id == Some(fixture.other_bot_user_id));
+    ensure!(via_bot_sql_is_bot == Some(false));
+    let via_bot_sql_count: i64 = sqlx::query_scalar(
             "select count(*) from mcp_public.telegram_messages where chat_id = -1001932061163 and user_id = $1 and via_bot_id = $2 and deleted_by_bot_at is null and spam_marked_at is null",
         )
         .bind(fixture.via_bot_author_id)
         .bind(fixture.other_bot_user_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(via_bot_count["count"].as_i64() == Some(via_bot_sql_count));
-        let expected_public_count: i64 = sqlx::query_scalar(
+    ensure!(via_bot_count["count"].as_i64() == Some(via_bot_sql_count));
+    let expected_public_count: i64 = sqlx::query_scalar(
             "select count(*) from mcp_public.telegram_messages where chat_id = -1001932061163 and deleted_by_bot_at is null and spam_marked_at is null and (user_id is not null or sender_chat_id is not null) and not coalesce(is_forwarded, false) and not coalesce(is_automatic_forward, false)",
         )
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        let public_count = call_object(&client, "chat.count_messages", json!({})).await?;
-        ensure!(public_count["count"] == expected_public_count);
-        let (other_bot_sql_author, other_bot_sql_via_bot): (Option<i64>, Option<i64>) =
+    let public_count = call_object(client, "chat.count_messages", json!({})).await?;
+    ensure!(public_count["count"] == expected_public_count);
+    let (other_bot_sql_author, other_bot_sql_via_bot): (Option<i64>, Option<i64>) =
             sqlx::query_as(
                 "select user_id, via_bot_id from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1",
             )
             .bind(fixture.other_bot_message_id)
-            .fetch_one(&fixture_pool)
+            .fetch_one(fixture_pool)
             .await?;
-        ensure!(other_bot_sql_author == Some(fixture.other_bot_user_id));
-        ensure!(other_bot_sql_via_bot.is_none());
-        let sender_chat_sql: (Option<i64>, Option<i64>) = sqlx::query_as(
+    ensure!(other_bot_sql_author == Some(fixture.other_bot_user_id));
+    ensure!(other_bot_sql_via_bot.is_none());
+    let sender_chat_sql: (Option<i64>, Option<i64>) = sqlx::query_as(
             "select user_id, sender_chat_id from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1",
         )
         .bind(fixture.sender_chat_message_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(sender_chat_sql.0.is_none());
-        ensure!(sender_chat_sql.1 == Some(-1007770001));
-        let forward_sql_flags: (bool, bool) = sqlx::query_as(
+    ensure!(sender_chat_sql.0.is_none());
+    ensure!(sender_chat_sql.1 == Some(-1007770001));
+    let forward_sql_flags: (bool, bool) = sqlx::query_as(
             "select coalesce(is_forwarded, false), coalesce(is_automatic_forward, false) from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1",
         )
         .bind(fixture.auto_forward_message_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(forward_sql_flags == (true, true));
-        let auto_forward_public_count: i64 = sqlx::query_scalar(
+    ensure!(forward_sql_flags == (true, true));
+    let auto_forward_public_count: i64 = sqlx::query_scalar(
             "select count(*) from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1 and is_forwarded and is_automatic_forward",
         )
         .bind(fixture.auto_forward_message_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(auto_forward_public_count == 1);
-        let manual_forward_sql: (bool, bool, Option<i64>) = sqlx::query_as(
+    ensure!(auto_forward_public_count == 1);
+    let manual_forward_sql: (bool, bool, Option<i64>) = sqlx::query_as(
             "select coalesce(is_forwarded, false), coalesce(is_automatic_forward, false), user_id from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1",
         )
         .bind(fixture.manual_forward_message_id)
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        ensure!(manual_forward_sql == (true, false, Some(fixture.manual_forward_user_id)));
-        let expected_deployed_bot_count: i64 = sqlx::query_scalar(
+    ensure!(manual_forward_sql == (true, false, Some(fixture.manual_forward_user_id)));
+    let expected_deployed_bot_count: i64 = sqlx::query_scalar(
             "select count(*) from mcp_public.telegram_messages where chat_id = -1001932061163 and user_id = 8907803505 and deleted_by_bot_at is null and spam_marked_at is null and not coalesce(is_forwarded, false) and not coalesce(is_automatic_forward, false)",
         )
-        .fetch_one(&fixture_pool)
+        .fetch_one(fixture_pool)
         .await?;
-        let deployed_bot_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"user_id": 8907803505_i64}),
-        )
-        .await?;
-        ensure!(deployed_bot_count["count"] == expected_deployed_bot_count);
-        // Scenario phase: compare public counts and identities with the independent SQL oracle.
-        let recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"user_id": fixture.bot_user_id, "limit": 10}),
-        )
-        .await?;
-        // Scenario phase: verify transcript search and message-context projections.
-        let voice = recent["messages"]
-            .as_array()
-            .and_then(|messages| {
-                messages
-                    .iter()
-                    .find(|message| message["message_id"] == fixture.voice_message_id)
-            })
-            .context("voice fixture must be returned by recent messages")?;
-        ensure!(voice["transcription"] == fixture.transcript_marker);
-        ensure!(voice["media"]["voice"] == true);
-        ensure!(voice["media"]["photo"] == false);
+    let deployed_bot_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"user_id": 8907803505_i64}),
+    )
+    .await?;
+    ensure!(deployed_bot_count["count"] == expected_deployed_bot_count);
+    // Scenario phase: compare public counts and identities with the independent SQL oracle.
+    let recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"user_id": fixture.bot_user_id, "limit": 10}),
+    )
+    .await?;
+    Ok(recent)
+}
 
-        let transcript = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.transcript_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(transcript["total_count"] == 1);
-        ensure!(transcript["messages"][0]["message_id"] == fixture.voice_message_id);
-        ensure!(transcript["messages"][0]["text"] == "[медиа без текста]");
-        ensure!(transcript["messages"][0]["transcription"] == fixture.transcript_marker);
-        ensure!(transcript["messages"][0]["media"]["voice"] == true);
-        let transcript_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"query": fixture.transcript_marker, "match_mode": "literal"}),
-        )
-        .await?;
-        ensure!(transcript_count["count"] == 1);
-        let transcript_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.voice_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(transcript_context["context"][0]["transcription"] == fixture.transcript_marker);
-        ensure!(transcript_context["context"][0]["media"]["voice"] == true);
-        let transcript_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.voice_message_id}),
-        )
-        .await?;
-        ensure!(transcript_thread["thread"].as_array().is_some_and(|thread| {
-            thread.iter().any(|message| message["message_id"] == fixture.voice_message_id
-                && message["transcription"] == fixture.transcript_marker)
-        }));
-        ensure!(transcript_thread["thread"].as_array().is_some_and(|thread| {
-            thread.iter().any(|message| message["message_id"] == fixture.voice_message_id
-                && message["media"]["voice"] == true)
-        }));
-        let interaction = call_object(
-            &client,
+async fn assert_voice_sender_chat_and_missing_profile(
+    client: &McpClient,
+    fixture: &crate::support::fixtures::PublicProjectionRegression,
+    fixture_pool: sqlx::PgPool,
+    recent: serde_json::Value,
+) -> Result<()> {
+    // Scenario phase: verify transcript search and message-context projections.
+    let voice = recent["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .find(|message| message["message_id"] == fixture.voice_message_id)
+        })
+        .context("voice fixture must be returned by recent messages")?;
+    ensure!(voice["transcription"] == fixture.transcript_marker);
+    ensure!(voice["media"]["voice"] == true);
+    ensure!(voice["media"]["photo"] == false);
+
+    let transcript = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.transcript_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(transcript["total_count"] == 1);
+    ensure!(transcript["messages"][0]["message_id"] == fixture.voice_message_id);
+    ensure!(transcript["messages"][0]["text"] == "[медиа без текста]");
+    ensure!(transcript["messages"][0]["transcription"] == fixture.transcript_marker);
+    ensure!(transcript["messages"][0]["media"]["voice"] == true);
+    let transcript_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"query": fixture.transcript_marker, "match_mode": "literal"}),
+    )
+    .await?;
+    ensure!(transcript_count["count"] == 1);
+    let transcript_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.voice_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(transcript_context["context"][0]["transcription"] == fixture.transcript_marker);
+    ensure!(transcript_context["context"][0]["media"]["voice"] == true);
+    let transcript_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.voice_message_id}),
+    )
+    .await?;
+    ensure!(
+        transcript_thread["thread"]
+            .as_array()
+            .is_some_and(|thread| {
+                thread.iter().any(|message| {
+                    message["message_id"] == fixture.voice_message_id
+                        && message["transcription"] == fixture.transcript_marker
+                })
+            })
+    );
+    ensure!(
+        transcript_thread["thread"]
+            .as_array()
+            .is_some_and(|thread| {
+                thread.iter().any(|message| {
+                    message["message_id"] == fixture.voice_message_id
+                        && message["media"]["voice"] == true
+                })
+            })
+    );
+    let interaction = call_object(
+            client,
             "chat.get_user_interactions",
             json!({"first_user_id": fixture.bot_user_id, "second_user_id": fixture.missing_profile_user_id, "limit": 5}),
         )
         .await?;
-        ensure!(interaction["interactions"].as_array().is_some_and(|interactions| {
-            interactions.iter().any(|item| item["replied_to"]["message_id"] == fixture.voice_message_id
-                && item["replied_to"]["transcription"] == fixture.transcript_marker)
-        }));
-        ensure!(interaction["interactions"].as_array().is_some_and(|interactions| {
-            interactions.iter().any(|item| item["replied_to"]["message_id"] == fixture.voice_message_id
-                && item["replied_to"]["media"]["voice"] == true)
-        }));
-        let transcript_full_text = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.transcript_marker, "match_mode": "full_text", "limit": 5}),
-        )
-        .await?;
-        ensure!(transcript_full_text["total_count"] == 1);
-        let transcript_words = call_object(
-            &client,
-            "chat.count_word_occurrences",
-            json!({"query": "synthetic", "user_id": fixture.bot_user_id}),
-        )
-        .await?;
-        ensure!(transcript_words["count"] == 2);
-
-        let sender_chat = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.sender_chat_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(sender_chat["total_count"] == 1);
-        ensure!(sender_chat["messages"][0]["message_id"] == fixture.sender_chat_message_id);
-        ensure!(sender_chat["messages"][0]["user_id"].is_null());
-        let sender_chat_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"limit": 100}),
-        )
-        .await?;
-        ensure!(sender_chat_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.sender_chat_message_id
-                    && message["user_id"].is_null()
+    ensure!(
+        interaction["interactions"]
+            .as_array()
+            .is_some_and(|interactions| {
+                interactions.iter().any(|item| {
+                    item["replied_to"]["message_id"] == fixture.voice_message_id
+                        && item["replied_to"]["transcription"] == fixture.transcript_marker
+                })
             })
-        }));
-        let sender_chat_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.sender_chat_message_id}),
-        )
-        .await?;
-        ensure!(sender_chat_direct["found"] == true);
-        ensure!(sender_chat_direct["message"]["user_id"].is_null());
-        let sender_chat_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.sender_chat_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(sender_chat_context["context"][0]["message_id"] == fixture.sender_chat_message_id);
-        ensure!(sender_chat_context["context"][0]["user_id"].is_null());
-        let sender_chat_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.sender_chat_message_id}),
-        )
-        .await?;
-        ensure!(sender_chat_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.sender_chat_message_id
-                    && message["user_id"].is_null()
+    );
+    ensure!(
+        interaction["interactions"]
+            .as_array()
+            .is_some_and(|interactions| {
+                interactions.iter().any(|item| {
+                    item["replied_to"]["message_id"] == fixture.voice_message_id
+                        && item["replied_to"]["media"]["voice"] == true
+                })
             })
-        }));
-        let sender_chat_count = call_object(&client, "chat.count_messages", json!({"query": fixture.sender_chat_marker, "match_mode": "literal"})).await?;
-        ensure!(sender_chat_count["count"] == 1);
+    );
+    let transcript_full_text = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.transcript_marker, "match_mode": "full_text", "limit": 5}),
+    )
+    .await?;
+    ensure!(transcript_full_text["total_count"] == 1);
+    let transcript_words = call_object(
+        client,
+        "chat.count_word_occurrences",
+        json!({"query": "synthetic", "user_id": fixture.bot_user_id}),
+    )
+    .await?;
+    ensure!(transcript_words["count"] == 2);
 
-        let missing_profile = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.missing_profile_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(missing_profile["total_count"] == 1);
-        ensure!(missing_profile["messages"][0]["message_id"] == fixture.missing_profile_message_id);
-        let missing_profile_sql: (i64, i32, i64, String) = sqlx::query_as(
+    let sender_chat = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.sender_chat_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(sender_chat["total_count"] == 1);
+    ensure!(sender_chat["messages"][0]["message_id"] == fixture.sender_chat_message_id);
+    ensure!(sender_chat["messages"][0]["user_id"].is_null());
+    let sender_chat_recent =
+        call_object(client, "chat.get_recent_messages", json!({"limit": 100})).await?;
+    ensure!(
+        sender_chat_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.sender_chat_message_id
+                        && message["user_id"].is_null()
+                })
+            })
+    );
+    let sender_chat_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.sender_chat_message_id}),
+    )
+    .await?;
+    ensure!(sender_chat_direct["found"] == true);
+    ensure!(sender_chat_direct["message"]["user_id"].is_null());
+    let sender_chat_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.sender_chat_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(sender_chat_context["context"][0]["message_id"] == fixture.sender_chat_message_id);
+    ensure!(sender_chat_context["context"][0]["user_id"].is_null());
+    let sender_chat_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.sender_chat_message_id}),
+    )
+    .await?;
+    ensure!(
+        sender_chat_thread["thread"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.sender_chat_message_id
+                        && message["user_id"].is_null()
+                })
+            })
+    );
+    let sender_chat_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"query": fixture.sender_chat_marker, "match_mode": "literal"}),
+    )
+    .await?;
+    ensure!(sender_chat_count["count"] == 1);
+
+    let missing_profile = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.missing_profile_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(missing_profile["total_count"] == 1);
+    ensure!(missing_profile["messages"][0]["message_id"] == fixture.missing_profile_message_id);
+    let missing_profile_sql: (i64, i32, i64, String) = sqlx::query_as(
             "select chat_id, message_id, user_id, text from mcp_public.telegram_messages where chat_id = -1001932061163 and message_id = $1",
         )
         .bind(fixture.missing_profile_message_id)
         .fetch_one(&fixture_pool)
         .await?;
-        ensure!(missing_profile_sql.0 == -1001932061163);
-        ensure!(missing_profile_sql.1 == fixture.missing_profile_message_id);
-        ensure!(missing_profile_sql.2 == fixture.missing_profile_user_id);
-        ensure!(missing_profile_sql.3 == fixture.missing_profile_marker);
-        ensure!(missing_profile["messages"][0]["user_id"] == missing_profile_sql.2);
-        ensure!(missing_profile["messages"][0]["text"] == missing_profile_sql.3);
-        let missing_profile_sql_count: i64 = query_scalar(
+    ensure!(missing_profile_sql.0 == -1001932061163);
+    ensure!(missing_profile_sql.1 == fixture.missing_profile_message_id);
+    ensure!(missing_profile_sql.2 == fixture.missing_profile_user_id);
+    ensure!(missing_profile_sql.3 == fixture.missing_profile_marker);
+    ensure!(missing_profile["messages"][0]["user_id"] == missing_profile_sql.2);
+    ensure!(missing_profile["messages"][0]["text"] == missing_profile_sql.3);
+    let missing_profile_sql_count: i64 = query_scalar(
             "select count(*) from mcp_public.telegram_messages where chat_id = -1001932061163 and text = $1",
         )
         .bind(&fixture.missing_profile_marker)
         .fetch_one(&fixture_pool)
         .await?;
-        fixture_pool.close().await;
-        let missing_profile_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"query": fixture.missing_profile_marker, "match_mode": "literal"}),
-        )
-        .await?;
-        ensure!(missing_profile_sql_count == 1);
-        ensure!(missing_profile_count["count"] == missing_profile_sql_count);
-        let missing_profile_recent =
-            call_object(&client, "chat.get_recent_messages", json!({"limit": 100})).await?;
-        ensure!(missing_profile_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.missing_profile_message_id
-                    && message["user_id"] == missing_profile_sql.2
-                    && message["text"] == missing_profile_sql.3
+    fixture_pool.close().await;
+    let missing_profile_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"query": fixture.missing_profile_marker, "match_mode": "literal"}),
+    )
+    .await?;
+    ensure!(missing_profile_sql_count == 1);
+    ensure!(missing_profile_count["count"] == missing_profile_sql_count);
+    let missing_profile_recent =
+        call_object(client, "chat.get_recent_messages", json!({"limit": 100})).await?;
+    ensure!(
+        missing_profile_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.missing_profile_message_id
+                        && message["user_id"] == missing_profile_sql.2
+                        && message["text"] == missing_profile_sql.3
+                })
             })
-        }));
-        let missing_profile_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.missing_profile_message_id}),
-        )
-        .await?;
-        ensure!(missing_profile_direct["found"] == true);
-        ensure!(missing_profile_direct["message"]["user_id"] == missing_profile_sql.2);
-        ensure!(missing_profile_direct["message"]["text"] == missing_profile_sql.3);
-        let missing_profile_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.missing_profile_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(missing_profile_context["context"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.missing_profile_message_id
-                    && message["user_id"] == missing_profile_sql.2
-                    && message["text"] == missing_profile_sql.3
+    );
+    let missing_profile_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.missing_profile_message_id}),
+    )
+    .await?;
+    ensure!(missing_profile_direct["found"] == true);
+    ensure!(missing_profile_direct["message"]["user_id"] == missing_profile_sql.2);
+    ensure!(missing_profile_direct["message"]["text"] == missing_profile_sql.3);
+    let missing_profile_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.missing_profile_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(
+        missing_profile_context["context"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.missing_profile_message_id
+                        && message["user_id"] == missing_profile_sql.2
+                        && message["text"] == missing_profile_sql.3
+                })
             })
-        }));
-        let missing_profile_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.missing_profile_message_id}),
-        )
-        .await?;
-        ensure!(missing_profile_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message["message_id"] == fixture.missing_profile_message_id
-                    && message["user_id"] == missing_profile_sql.2
-                    && message["text"] == missing_profile_sql.3
+    );
+    let missing_profile_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.missing_profile_message_id}),
+    )
+    .await?;
+    ensure!(
+        missing_profile_thread["thread"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.missing_profile_message_id
+                        && message["user_id"] == missing_profile_sql.2
+                        && message["text"] == missing_profile_sql.3
+                })
             })
-        }));
+    );
+    Ok(())
+}
 
-        let auto_forward_hidden = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.auto_forward_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(auto_forward_hidden["total_count"] == 0);
-        let auto_forward_visible = call_object(
-            &client,
+async fn assert_forward_visibility(
+    client: &McpClient,
+    fixture: &crate::support::fixtures::PublicProjectionRegression,
+) -> Result<()> {
+    let auto_forward_hidden = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.auto_forward_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(auto_forward_hidden["total_count"] == 0);
+    let auto_forward_visible = call_object(
+            client,
             "chat.search_messages",
             json!({"query": fixture.auto_forward_marker, "match_mode": "literal", "include_forwards": true, "limit": 5}),
         )
         .await?;
-        ensure!(auto_forward_visible["total_count"] == 1);
-        ensure!(auto_forward_visible["messages"][0]["message_id"] == fixture.auto_forward_message_id);
-        let auto_forward_default_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"query": fixture.auto_forward_marker, "match_mode": "literal"}),
-        )
-        .await?;
-        ensure!(auto_forward_default_count["count"] == 0);
-        let auto_forward_included_count = call_object(
-            &client,
+    ensure!(auto_forward_visible["total_count"] == 1);
+    ensure!(auto_forward_visible["messages"][0]["message_id"] == fixture.auto_forward_message_id);
+    let auto_forward_default_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"query": fixture.auto_forward_marker, "match_mode": "literal"}),
+    )
+    .await?;
+    ensure!(auto_forward_default_count["count"] == 0);
+    let auto_forward_included_count = call_object(
+            client,
             "chat.count_messages",
             json!({"query": fixture.auto_forward_marker, "match_mode": "literal", "include_forwards": true}),
         )
         .await?;
-        ensure!(auto_forward_included_count["count"] == 1);
-        let auto_forward_default_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"limit": 100}),
-        )
-        .await?;
-        ensure!(!auto_forward_default_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.auto_forward_message_id)
-        }));
-        let auto_forward_included_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"limit": 100, "include_forwards": true}),
-        )
-        .await?;
-        ensure!(auto_forward_included_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.auto_forward_message_id)
-        }));
-        let auto_forward_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.auto_forward_message_id}),
-        )
-        .await?;
-        ensure!(auto_forward_direct["found"] == true);
-        ensure!(auto_forward_direct["message"]["message_id"] == fixture.auto_forward_message_id);
-        let auto_forward_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.auto_forward_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(auto_forward_context["context"][0]["message_id"] == fixture.auto_forward_message_id);
-        let auto_forward_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.auto_forward_message_id}),
-        )
-        .await?;
-        ensure!(auto_forward_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.auto_forward_message_id)
-        }));
+    ensure!(auto_forward_included_count["count"] == 1);
+    let auto_forward_default_recent =
+        call_object(client, "chat.get_recent_messages", json!({"limit": 100})).await?;
+    ensure!(
+        !auto_forward_default_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["message_id"] == fixture.auto_forward_message_id)
+            })
+    );
+    let auto_forward_included_recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"limit": 100, "include_forwards": true}),
+    )
+    .await?;
+    ensure!(
+        auto_forward_included_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["message_id"] == fixture.auto_forward_message_id)
+            })
+    );
+    let auto_forward_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.auto_forward_message_id}),
+    )
+    .await?;
+    ensure!(auto_forward_direct["found"] == true);
+    ensure!(auto_forward_direct["message"]["message_id"] == fixture.auto_forward_message_id);
+    let auto_forward_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.auto_forward_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(auto_forward_context["context"][0]["message_id"] == fixture.auto_forward_message_id);
+    let auto_forward_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.auto_forward_message_id}),
+    )
+    .await?;
+    ensure!(
+        auto_forward_thread["thread"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["message_id"] == fixture.auto_forward_message_id)
+            })
+    );
 
-        let manual_forward_default_count = call_object(
-            &client,
-            "chat.count_messages",
-            json!({"query": fixture.manual_forward_marker, "match_mode": "literal"}),
-        )
-        .await?;
-        ensure!(manual_forward_default_count["count"] == 0);
-        let manual_forward_included_count = call_object(
-            &client,
+    let manual_forward_default_count = call_object(
+        client,
+        "chat.count_messages",
+        json!({"query": fixture.manual_forward_marker, "match_mode": "literal"}),
+    )
+    .await?;
+    ensure!(manual_forward_default_count["count"] == 0);
+    let manual_forward_included_count = call_object(
+            client,
             "chat.count_messages",
             json!({"query": fixture.manual_forward_marker, "match_mode": "literal", "include_forwards": true}),
         )
         .await?;
-        ensure!(manual_forward_included_count["count"] == 1);
-        let manual_forward_default_search = call_object(
-            &client,
-            "chat.search_messages",
-            json!({"query": fixture.manual_forward_marker, "match_mode": "literal", "limit": 5}),
-        )
-        .await?;
-        ensure!(manual_forward_default_search["total_count"] == 0);
-        let manual_forward_included_search = call_object(
-            &client,
+    ensure!(manual_forward_included_count["count"] == 1);
+    let manual_forward_default_search = call_object(
+        client,
+        "chat.search_messages",
+        json!({"query": fixture.manual_forward_marker, "match_mode": "literal", "limit": 5}),
+    )
+    .await?;
+    ensure!(manual_forward_default_search["total_count"] == 0);
+    let manual_forward_included_search = call_object(
+            client,
             "chat.search_messages",
             json!({"query": fixture.manual_forward_marker, "match_mode": "literal", "include_forwards": true, "limit": 5}),
         )
         .await?;
-        ensure!(manual_forward_included_search["total_count"] == 1);
-        ensure!(manual_forward_included_search["messages"][0]["message_id"] == fixture.manual_forward_message_id);
-        ensure!(manual_forward_included_search["messages"][0]["is_forwarded"] == true);
-        let manual_forward_default_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"user_id": fixture.manual_forward_user_id, "limit": 100}),
-        )
-        .await?;
-        ensure!(!manual_forward_default_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.manual_forward_message_id)
-        }));
-        let manual_forward_included_recent = call_object(
-            &client,
-            "chat.get_recent_messages",
-            json!({"user_id": fixture.manual_forward_user_id, "limit": 100, "include_forwards": true}),
-        )
-        .await?;
-        ensure!(manual_forward_included_recent["messages"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.manual_forward_message_id
-                && message["user_id"] == fixture.manual_forward_user_id
-                && message["is_forwarded"] == true)
-        }));
-        let manual_forward_direct = call_object(
-            &client,
-            "chat.get_message",
-            json!({"message_id": fixture.manual_forward_message_id}),
-        )
-        .await?;
-        ensure!(manual_forward_direct["found"] == true);
-        ensure!(manual_forward_direct["message"]["is_forwarded"] == true);
-        let manual_forward_context = call_object(
-            &client,
-            "chat.get_message_context",
-            json!({"message_id": fixture.manual_forward_message_id, "before": 0, "after": 0}),
-        )
-        .await?;
-        ensure!(manual_forward_context["context"][0]["is_forwarded"] == true);
-        let manual_forward_thread = call_object(
-            &client,
-            "chat.get_reply_thread",
-            json!({"message_id": fixture.manual_forward_message_id}),
-        )
-        .await?;
-        ensure!(manual_forward_thread["thread"].as_array().is_some_and(|messages| {
-            messages.iter().any(|message| message["message_id"] == fixture.manual_forward_message_id
-                && message["is_forwarded"] == true)
-        }));
-        assert_hidden_message_not_visible(
-            &client,
-            fixture.spam_user_id,
-            fixture.spam_message_id,
-            &fixture.spam_marker,
-        )
-        .await?;
-        assert_hidden_message_not_visible(
-            &client,
-            fixture.deleted_user_id,
-            fixture.deleted_message_id,
-            &fixture.deleted_marker,
-        )
-        .await?;
-        client.shutdown().await;
-        Ok(())
-    })
-    .await
+    ensure!(manual_forward_included_search["total_count"] == 1);
+    ensure!(
+        manual_forward_included_search["messages"][0]["message_id"]
+            == fixture.manual_forward_message_id
+    );
+    ensure!(manual_forward_included_search["messages"][0]["is_forwarded"] == true);
+    let manual_forward_default_recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"user_id": fixture.manual_forward_user_id, "limit": 100}),
+    )
+    .await?;
+    ensure!(
+        !manual_forward_default_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["message_id"] == fixture.manual_forward_message_id)
+            })
+    );
+    let manual_forward_included_recent = call_object(
+        client,
+        "chat.get_recent_messages",
+        json!({"user_id": fixture.manual_forward_user_id, "limit": 100, "include_forwards": true}),
+    )
+    .await?;
+    ensure!(
+        manual_forward_included_recent["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.manual_forward_message_id
+                        && message["user_id"] == fixture.manual_forward_user_id
+                        && message["is_forwarded"] == true
+                })
+            })
+    );
+    let manual_forward_direct = call_object(
+        client,
+        "chat.get_message",
+        json!({"message_id": fixture.manual_forward_message_id}),
+    )
+    .await?;
+    ensure!(manual_forward_direct["found"] == true);
+    ensure!(manual_forward_direct["message"]["is_forwarded"] == true);
+    let manual_forward_context = call_object(
+        client,
+        "chat.get_message_context",
+        json!({"message_id": fixture.manual_forward_message_id, "before": 0, "after": 0}),
+    )
+    .await?;
+    ensure!(manual_forward_context["context"][0]["is_forwarded"] == true);
+    let manual_forward_thread = call_object(
+        client,
+        "chat.get_reply_thread",
+        json!({"message_id": fixture.manual_forward_message_id}),
+    )
+    .await?;
+    ensure!(
+        manual_forward_thread["thread"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["message_id"] == fixture.manual_forward_message_id
+                        && message["is_forwarded"] == true
+                })
+            })
+    );
+    assert_hidden_message_not_visible(
+        client,
+        fixture.spam_user_id,
+        fixture.spam_message_id,
+        &fixture.spam_marker,
+    )
+    .await?;
+    assert_hidden_message_not_visible(
+        client,
+        fixture.deleted_user_id,
+        fixture.deleted_message_id,
+        &fixture.deleted_marker,
+    )
+    .await?;
+    Ok(())
 }
 
 #[ignore = "requires a migrated disposable PostgreSQL database"]

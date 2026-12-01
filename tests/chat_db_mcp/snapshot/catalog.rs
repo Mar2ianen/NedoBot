@@ -425,335 +425,12 @@ async fn public_snapshot_catalog_and_message_keys_are_exhaustively_retrievable_o
             .await?;
             ensure!(foreign["found"] == false, "message from another chat must not be visible");
         }
-        // Scenario phase: enumerate every reviewed view and compare MCP pages to SQL.
-        for table in &expected_names {
-            let description = raw_mcp_call(
-                &mut client,
-                "db.describe_table",
-                json!({"table": table}),
-            )
-            .await?;
-            let primary_key = description["primary_key"]
-                .as_array()
-                .with_context(|| format!("{table} description must expose its primary key"))?
-                .iter()
-                .map(|column| {
-                    column
-                        .as_str()
-                        .map(str::to_owned)
-                        .context("primary key entries must be strings")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(!primary_key.is_empty(), "{table} must have a stable primary key");
-            let all_columns = description["columns"]
-                .as_array()
-                .with_context(|| format!("{table} description must expose its columns"))?
-                .iter()
-                .map(|column| {
-                    column["name"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .context("described column must have a name")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(!all_columns.is_empty(), "{table} must expose reviewed columns");
-            let column_types = description["columns"]
-                .as_array()
-                .context("described columns must be an array")?
-                .iter()
-                .map(|column| {
-                    Ok((
-                        column["name"]
-                            .as_str()
-                            .context("described column must have a name")?
-                            .to_owned(),
-                        column["type"]
-                            .as_str()
-                            .context("described column must have a PostgreSQL type")?
-                            .to_owned(),
-                    ))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-
-            let count = raw_mcp_call(
-                &mut client,
-                "db.count",
-                json!({"table": table}),
-            )
-            .await?;
-            let sql_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "select count(*) from mcp_public.\"{table}\""
-            )))
-            .fetch_one(&pool)
-            .await?;
-            ensure!(
-                count["count"].as_i64() == Some(sql_count),
-                "{table} MCP count must match the independent SQL count"
-            );
-
-            ensure!(!primary_key.is_empty(), "{table} must expose a primary key");
-            let quoted_key = primary_key
-                .iter()
-                .map(|column| quote_test_identifier(column))
-                .collect::<Result<Vec<_>>>()?;
-            let key_expression = format!("jsonb_build_array({})", quoted_key.join(", "));
-            let sql = format!(
-                "select {key_expression} from mcp_public.{} order by {}",
-                quote_test_identifier(table)?,
-                quoted_key.join(", ")
-            );
-            let expected = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql))
-                .fetch_all(&pool)
-                .await?;
-            ensure!(
-                expected.len() as i64 == sql_count,
-                "{table} independent primary-key oracle must match count"
-            );
-            let non_key_columns = all_columns
-                .iter()
-                .filter(|column| !primary_key.contains(column))
-                .cloned()
-                .collect::<Vec<_>>();
-            let non_key_capacity = 40usize.saturating_sub(primary_key.len());
-            ensure!(non_key_capacity > 0, "{table} primary key exceeds select column limit");
-            let mut column_batches = if non_key_columns.is_empty() {
-                vec![primary_key.clone()]
-            } else {
-                non_key_columns
-                    .chunks(non_key_capacity)
-                    .map(|batch| {
-                        primary_key
-                            .iter()
-                            .cloned()
-                            .chain(batch.iter().cloned())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if column_batches.is_empty() {
-                column_batches.push(primary_key.clone());
-            }
-
-            if let Some(first_key) = expected.first().and_then(Value::as_array) {
-                let key = primary_key
-                    .iter()
-                    .cloned()
-                    .zip(first_key.iter().cloned())
-                    .collect::<serde_json::Map<_, _>>();
-                for columns in &column_batches {
-                    let fetched = raw_mcp_call(
-                        &mut client,
-                        "db.fetch_row",
-                        json!({"table": table, "key": key, "columns": columns}),
-                    )
-                    .await?;
-                    let row = fetched["row"].as_object().with_context(|| {
-                        format!("{table} representative PK fetch must return a row")
-                    })?;
-                    for column in columns {
-                        ensure!(
-                            row.get(column).is_some(),
-                            "{table} PK fetch omitted selected public column {column}"
-                        );
-                    }
-                    for (column, value) in primary_key.iter().zip(first_key) {
-                        ensure!(row.get(column) == Some(value), "{table} PK fetch changed {column}");
-                    }
-                }
-            }
-
-            for (batch_index, columns) in column_batches.iter().enumerate() {
-                eprintln!(
-                    "public snapshot full-row scan started: table={table}, batch={batch_index}, columns={}",
-                    columns.len()
-                );
-                let mut actual = Vec::with_capacity(expected.len());
-                let mut truncated_fields = BTreeSet::new();
-                let prefix_len = primary_key.len().saturating_sub(1);
-                let mut group_start = 0;
-                while group_start < expected.len() {
-                    let first_key = expected[group_start]
-                        .as_array()
-                        .context("SQL primary key oracle must return arrays")?;
-                    let mut group_end = group_start + 1;
-                    while group_end < expected.len()
-                        && expected[group_end].as_array().is_some_and(|key| {
-                            key.get(..prefix_len) == first_key.get(..prefix_len)
-                        })
-                    {
-                        group_end += 1;
-                    }
-
-                    let mut page_start = group_start;
-                    let mut after_last: Option<Value> = None;
-                    while page_start < group_end {
-                        let expected_first_key = expected[page_start]
-                            .as_array()
-                            .context("SQL primary key oracle must return arrays")?;
-                        let mut filters = primary_key[..prefix_len]
-                            .iter()
-                            .zip(first_key)
-                            .map(|(column, value)| {
-                                json!({"column": column, "op": "eq", "value": value})
-                            })
-                            .collect::<Vec<_>>();
-                        let last_column = primary_key
-                            .last()
-                            .context("SQL primary key must not be empty")?;
-                        if let Some(value) = &after_last {
-                            filters.push(json!({"column": last_column, "op": "gt", "value": value}));
-                        }
-                        let page = raw_mcp_call(
-                            &mut client,
-                            "db.select",
-                            json!({
-                                "table": table,
-                                "columns": columns,
-                                "filters": filters,
-                                "order_by": primary_key.iter().map(|column| json!({"column": column, "direction": "asc"})).collect::<Vec<_>>(),
-                                "limit": 200,
-                            }),
-                        )
-                        .await
-                        .with_context(|| format!("{table} keyset page at row {page_start} failed"))?;
-                        let page_rows = page["rows"]
-                            .as_array()
-                            .with_context(|| format!("{table} page must return rows"))?;
-                        ensure!(!page_rows.is_empty(), "{table} keyset page unexpectedly empty");
-                        let page_end = page_start + page_rows.len();
-                        ensure!(page_end <= group_end, "{table} keyset page exceeded its PK group");
-                        let first_page_key = expected_first_key;
-                        let last_page_key = expected[page_end - 1]
-                            .as_array()
-                            .context("SQL primary key oracle must return arrays")?;
-                        let oracle_rows = sql_oracle_public_rows(
-                            &pool,
-                            table,
-                            &primary_key,
-                            columns,
-                            &column_types,
-                            first_page_key,
-                            last_page_key,
-                        )
-                        .await?;
-                        ensure!(
-                            oracle_rows.len() == page_rows.len(),
-                            "{table} SQL/MCP keyset page lengths differ at row {page_start}: oracle={}, mcp={}, expected={}",
-                            oracle_rows.len(),
-                            page_rows.len(),
-                            page_rows.len()
-                        );
-                        for (row_index, (row, oracle_row)) in
-                            page_rows.iter().zip(&oracle_rows).enumerate()
-                        {
-                            for column in columns {
-                                ensure!(
-                                    row.get(column).is_some(),
-                                    "{table} row must include every requested public column; missing {column}"
-                                );
-                            }
-                            let row_object = row
-                                .as_object()
-                                .context("MCP select row must be an object")?;
-                            let oracle_object = oracle_row
-                                .as_object()
-                                .context("SQL oracle row must be an object")?;
-                            let mismatched_columns = columns
-                                .iter()
-                                .chain(std::iter::once(&"_truncated_fields".to_owned()))
-                                .filter(|column| row_object.get(*column) != oracle_object.get(*column))
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            let mismatch_shapes = mismatched_columns
-                                .iter()
-                                .map(|column| {
-                                    let actual = row_object.get(column).map(json_shape_summary);
-                                    let oracle = oracle_object.get(column).map(json_shape_summary);
-                                    (column, actual, oracle)
-                                })
-                                .collect::<Vec<_>>();
-                            let mismatch_paths = mismatched_columns
-                                .iter()
-                                .filter_map(|column| {
-                                    let mut paths = Vec::new();
-                                    if let (Some(actual), Some(oracle)) =
-                                        (row_object.get(column), oracle_object.get(column))
-                                    {
-                                        differing_json_paths(
-                                            actual,
-                                            oracle,
-                                            column,
-                                            &mut paths,
-                                            8,
-                                        );
-                                    }
-                                    (!paths.is_empty()).then_some((column, paths))
-                                })
-                                .collect::<Vec<_>>();
-                            ensure!(
-                                mismatched_columns.is_empty(),
-                                "{table} MCP values differ from the independent SQL oracle at row {}: columns={mismatched_columns:?}, shapes={mismatch_shapes:?}, paths={mismatch_paths:?}",
-                                page_start + row_index
-                            );
-                            if let Some(fields) = row["_truncated_fields"].as_array() {
-                                for field in fields {
-                                    truncated_fields.insert(
-                                        field
-                                            .as_str()
-                                            .context("truncation marker must name a column")?
-                                            .to_owned(),
-                                    );
-                                }
-                            }
-                            let values = primary_key
-                                .iter()
-                                .map(|column| {
-                                    row.get(column)
-                                        .cloned()
-                                        .with_context(|| format!("{table}.{column} missing from row"))
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            actual.push(Value::Array(values));
-                        }
-                        after_last = last_page_key.last().cloned();
-                        let has_more = page["has_more"]
-                            .as_bool()
-                            .context("has_more must be boolean")?;
-                        ensure!(
-                            has_more == (page_end < group_end),
-                            "{table} MCP has_more disagrees with the independent PK oracle at row {page_end}"
-                        );
-                        page_start = page_end;
-                    }
-                    group_start = group_end;
-                }
-                ensure!(
-                    actual == expected,
-                    "{table} MCP column batch {batch_index} must return every primary key exactly once: expected {}, got {}, first mismatch index {:?}, same_set={}, expected_first_types={:?}, actual_first_types={:?}",
-                    expected.len(),
-                    actual.len(),
-                    expected.iter().zip(&actual).position(|(left, right)| left != right),
-                    sorted_key_set(&expected) == sorted_key_set(&actual),
-                    expected.first().map(json_key_types),
-                    actual.first().map(json_key_types),
-                );
-                ensure!(actual.len() == expected.len());
-                ensure!(
-                    truncated_fields.iter().all(|field| columns.contains(field)),
-                    "{table} truncation markers must refer only to requested columns"
-                );
-                if !truncated_fields.is_empty() {
-                    println!(
-                        "public MCP select reported explicitly truncated fields: table={table}, batch={batch_index}, columns={truncated_fields:?}"
-                    );
-                }
-                eprintln!(
-                    "public snapshot full-row scan passed: table={table}, batch={batch_index}, rows={}",
-                    actual.len()
-                );
-            }
-        }
-
+        assert_every_public_view_matches_independent_sql_oracle(
+            &mut client,
+            &pool,
+            &expected_names,
+        )
+        .await?;
         let one = raw_mcp_call(
             &mut client,
             "db.select",
@@ -878,6 +555,349 @@ async fn public_snapshot_catalog_and_message_keys_are_exhaustively_retrievable_o
         Ok(())
     })
     .await
+}
+
+async fn assert_every_public_view_matches_independent_sql_oracle(
+    client: &mut rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    pool: &sqlx::PgPool,
+    expected_names: &BTreeSet<&str>,
+) -> Result<()> {
+    // Scenario phase: enumerate every reviewed view and compare MCP pages to SQL.
+    for table in expected_names {
+        let description =
+            raw_mcp_call(client, "db.describe_table", json!({"table": table})).await?;
+        let primary_key = description["primary_key"]
+            .as_array()
+            .with_context(|| format!("{table} description must expose its primary key"))?
+            .iter()
+            .map(|column| {
+                column
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("primary key entries must be strings")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            !primary_key.is_empty(),
+            "{table} must have a stable primary key"
+        );
+        let all_columns = description["columns"]
+            .as_array()
+            .with_context(|| format!("{table} description must expose its columns"))?
+            .iter()
+            .map(|column| {
+                column["name"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("described column must have a name")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            !all_columns.is_empty(),
+            "{table} must expose reviewed columns"
+        );
+        let column_types = description["columns"]
+            .as_array()
+            .context("described columns must be an array")?
+            .iter()
+            .map(|column| {
+                Ok((
+                    column["name"]
+                        .as_str()
+                        .context("described column must have a name")?
+                        .to_owned(),
+                    column["type"]
+                        .as_str()
+                        .context("described column must have a PostgreSQL type")?
+                        .to_owned(),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+
+        let count = raw_mcp_call(client, "db.count", json!({"table": table})).await?;
+        let sql_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from mcp_public.\"{table}\""
+        )))
+        .fetch_one(pool)
+        .await?;
+        ensure!(
+            count["count"].as_i64() == Some(sql_count),
+            "{table} MCP count must match the independent SQL count"
+        );
+
+        ensure!(!primary_key.is_empty(), "{table} must expose a primary key");
+        let quoted_key = primary_key
+            .iter()
+            .map(|column| quote_test_identifier(column))
+            .collect::<Result<Vec<_>>>()?;
+        let key_expression = format!("jsonb_build_array({})", quoted_key.join(", "));
+        let sql = format!(
+            "select {key_expression} from mcp_public.{} order by {}",
+            quote_test_identifier(table)?,
+            quoted_key.join(", ")
+        );
+        let expected = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(pool)
+            .await?;
+        ensure!(
+            expected.len() as i64 == sql_count,
+            "{table} independent primary-key oracle must match count"
+        );
+        let non_key_columns = all_columns
+            .iter()
+            .filter(|column| !primary_key.contains(column))
+            .cloned()
+            .collect::<Vec<_>>();
+        let non_key_capacity = 40usize.saturating_sub(primary_key.len());
+        ensure!(
+            non_key_capacity > 0,
+            "{table} primary key exceeds select column limit"
+        );
+        let mut column_batches = if non_key_columns.is_empty() {
+            vec![primary_key.clone()]
+        } else {
+            non_key_columns
+                .chunks(non_key_capacity)
+                .map(|batch| {
+                    primary_key
+                        .iter()
+                        .cloned()
+                        .chain(batch.iter().cloned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        if column_batches.is_empty() {
+            column_batches.push(primary_key.clone());
+        }
+
+        if let Some(first_key) = expected.first().and_then(Value::as_array) {
+            let key = primary_key
+                .iter()
+                .cloned()
+                .zip(first_key.iter().cloned())
+                .collect::<serde_json::Map<_, _>>();
+            for columns in &column_batches {
+                let fetched = raw_mcp_call(
+                    client,
+                    "db.fetch_row",
+                    json!({"table": table, "key": key, "columns": columns}),
+                )
+                .await?;
+                let row = fetched["row"].as_object().with_context(|| {
+                    format!("{table} representative PK fetch must return a row")
+                })?;
+                for column in columns {
+                    ensure!(
+                        row.get(column).is_some(),
+                        "{table} PK fetch omitted selected public column {column}"
+                    );
+                }
+                for (column, value) in primary_key.iter().zip(first_key) {
+                    ensure!(
+                        row.get(column) == Some(value),
+                        "{table} PK fetch changed {column}"
+                    );
+                }
+            }
+        }
+
+        for (batch_index, columns) in column_batches.iter().enumerate() {
+            eprintln!(
+                "public snapshot full-row scan started: table={table}, batch={batch_index}, columns={}",
+                columns.len()
+            );
+            let mut actual = Vec::with_capacity(expected.len());
+            let mut truncated_fields = BTreeSet::new();
+            let prefix_len = primary_key.len().saturating_sub(1);
+            let mut group_start = 0;
+            while group_start < expected.len() {
+                let first_key = expected[group_start]
+                    .as_array()
+                    .context("SQL primary key oracle must return arrays")?;
+                let mut group_end = group_start + 1;
+                while group_end < expected.len()
+                    && expected[group_end]
+                        .as_array()
+                        .is_some_and(|key| key.get(..prefix_len) == first_key.get(..prefix_len))
+                {
+                    group_end += 1;
+                }
+
+                let mut page_start = group_start;
+                let mut after_last: Option<Value> = None;
+                while page_start < group_end {
+                    let expected_first_key = expected[page_start]
+                        .as_array()
+                        .context("SQL primary key oracle must return arrays")?;
+                    let mut filters = primary_key[..prefix_len]
+                        .iter()
+                        .zip(first_key)
+                        .map(
+                            |(column, value)| json!({"column": column, "op": "eq", "value": value}),
+                        )
+                        .collect::<Vec<_>>();
+                    let last_column = primary_key
+                        .last()
+                        .context("SQL primary key must not be empty")?;
+                    if let Some(value) = &after_last {
+                        filters.push(json!({"column": last_column, "op": "gt", "value": value}));
+                    }
+                    let page = raw_mcp_call(
+                        client,
+                        "db.select",
+                        json!({
+                            "table": table,
+                            "columns": columns,
+                            "filters": filters,
+                            "order_by": primary_key.iter().map(|column| json!({"column": column, "direction": "asc"})).collect::<Vec<_>>(),
+                            "limit": 200,
+                        }),
+                    )
+                    .await
+                    .with_context(|| format!("{table} keyset page at row {page_start} failed"))?;
+                    let page_rows = page["rows"]
+                        .as_array()
+                        .with_context(|| format!("{table} page must return rows"))?;
+                    ensure!(
+                        !page_rows.is_empty(),
+                        "{table} keyset page unexpectedly empty"
+                    );
+                    let page_end = page_start + page_rows.len();
+                    ensure!(
+                        page_end <= group_end,
+                        "{table} keyset page exceeded its PK group"
+                    );
+                    let first_page_key = expected_first_key;
+                    let last_page_key = expected[page_end - 1]
+                        .as_array()
+                        .context("SQL primary key oracle must return arrays")?;
+                    let oracle_rows = sql_oracle_public_rows(
+                        pool,
+                        table,
+                        &primary_key,
+                        columns,
+                        &column_types,
+                        first_page_key,
+                        last_page_key,
+                    )
+                    .await?;
+                    ensure!(
+                        oracle_rows.len() == page_rows.len(),
+                        "{table} SQL/MCP keyset page lengths differ at row {page_start}: oracle={}, mcp={}, expected={}",
+                        oracle_rows.len(),
+                        page_rows.len(),
+                        page_rows.len()
+                    );
+                    for (row_index, (row, oracle_row)) in
+                        page_rows.iter().zip(&oracle_rows).enumerate()
+                    {
+                        for column in columns {
+                            ensure!(
+                                row.get(column).is_some(),
+                                "{table} row must include every requested public column; missing {column}"
+                            );
+                        }
+                        let row_object = row
+                            .as_object()
+                            .context("MCP select row must be an object")?;
+                        let oracle_object = oracle_row
+                            .as_object()
+                            .context("SQL oracle row must be an object")?;
+                        let mismatched_columns = columns
+                            .iter()
+                            .chain(std::iter::once(&"_truncated_fields".to_owned()))
+                            .filter(|column| row_object.get(*column) != oracle_object.get(*column))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let mismatch_shapes = mismatched_columns
+                            .iter()
+                            .map(|column| {
+                                let actual = row_object.get(column).map(json_shape_summary);
+                                let oracle = oracle_object.get(column).map(json_shape_summary);
+                                (column, actual, oracle)
+                            })
+                            .collect::<Vec<_>>();
+                        let mismatch_paths = mismatched_columns
+                            .iter()
+                            .filter_map(|column| {
+                                let mut paths = Vec::new();
+                                if let (Some(actual), Some(oracle)) =
+                                    (row_object.get(column), oracle_object.get(column))
+                                {
+                                    differing_json_paths(actual, oracle, column, &mut paths, 8);
+                                }
+                                (!paths.is_empty()).then_some((column, paths))
+                            })
+                            .collect::<Vec<_>>();
+                        ensure!(
+                            mismatched_columns.is_empty(),
+                            "{table} MCP values differ from the independent SQL oracle at row {}: columns={mismatched_columns:?}, shapes={mismatch_shapes:?}, paths={mismatch_paths:?}",
+                            page_start + row_index
+                        );
+                        if let Some(fields) = row["_truncated_fields"].as_array() {
+                            for field in fields {
+                                truncated_fields.insert(
+                                    field
+                                        .as_str()
+                                        .context("truncation marker must name a column")?
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        let values = primary_key
+                            .iter()
+                            .map(|column| {
+                                row.get(column)
+                                    .cloned()
+                                    .with_context(|| format!("{table}.{column} missing from row"))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        actual.push(Value::Array(values));
+                    }
+                    after_last = last_page_key.last().cloned();
+                    let has_more = page["has_more"]
+                        .as_bool()
+                        .context("has_more must be boolean")?;
+                    ensure!(
+                        has_more == (page_end < group_end),
+                        "{table} MCP has_more disagrees with the independent PK oracle at row {page_end}"
+                    );
+                    page_start = page_end;
+                }
+                group_start = group_end;
+            }
+            ensure!(
+                actual == expected,
+                "{table} MCP column batch {batch_index} must return every primary key exactly once: expected {}, got {}, first mismatch index {:?}, same_set={}, expected_first_types={:?}, actual_first_types={:?}",
+                expected.len(),
+                actual.len(),
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .position(|(left, right)| left != right),
+                sorted_key_set(&expected) == sorted_key_set(&actual),
+                expected.first().map(json_key_types),
+                actual.first().map(json_key_types),
+            );
+            ensure!(actual.len() == expected.len());
+            ensure!(
+                truncated_fields.iter().all(|field| columns.contains(field)),
+                "{table} truncation markers must refer only to requested columns"
+            );
+            if !truncated_fields.is_empty() {
+                println!(
+                    "public MCP select reported explicitly truncated fields: table={table}, batch={batch_index}, columns={truncated_fields:?}"
+                );
+            }
+            eprintln!(
+                "public snapshot full-row scan passed: table={table}, batch={batch_index}, rows={}",
+                actual.len()
+            );
+        }
+    }
+
+    Ok(())
 }
 
 #[ignore = "requires TEST_DATABASE_URL pointing to the local public production snapshot"]
