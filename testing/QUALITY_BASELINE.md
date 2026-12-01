@@ -40,7 +40,7 @@
 | URL evidence PostgreSQL (`src/db/url_evidence.rs`) | 1 | Да: точная команда в `scripts/test.sh` |
 | New-user URL shadow PostgreSQL (`src/features/new_user_analysis.rs`) | 4 | Да: privacy, QR/removal, lock serialization и cancellation. Две последние — дополнительными командами как в CI, потому что `scripts/test.sh` их не содержит. |
 | Manual moderation PostgreSQL (`tests/manual_moderation.rs`) | 3 | Да: `--features manual-moderation --test manual_moderation -- --ignored` |
-| MCP PostgreSQL (`tests/chat_db_mcp.rs`) | 2 | Да: две отдельные точные команды `scripts/test.sh`; обе БД локальные disposable. |
+| MCP PostgreSQL (`tests/chat_db_mcp/`) | 2 | Да: две отдельные точные команды `scripts/test.sh`; обе БД локальные disposable. |
 | Миграции PostgreSQL (`tests/postgres_migrations.rs`) | 1 | Да: `--test postgres_migrations -- --ignored` |
 | URL inventory PostgreSQL (`src/bin/export_url_inventory.rs`) | 1 | Да: дополнительная CI-команда, отсутствующая в `scripts/test.sh`. |
 | Live `/ask` smoke (`src/features/ask/agent.rs`) | 1 | Нет: требует production-like DB, MCP и LLM конфигурации; не подходит для безопасного локального baseline. |
