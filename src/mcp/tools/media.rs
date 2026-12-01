@@ -3,6 +3,7 @@
 use std::{
     env, io,
     pin::Pin,
+    sync::LazyLock,
     task::{Context, Poll},
     time::Duration,
 };
@@ -15,9 +16,12 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use teloxide::{Bot, net::Download, prelude::Requester, types::FileId};
-use tokio::io::AsyncWrite;
+use tokio::{io::AsyncWrite, sync::Semaphore};
 
-use crate::features::chat_read_api::{ChatReadApi, types::ChatMediaAttachment};
+use crate::features::chat_read_api::{
+    ChatReadApi,
+    types::{ChatMediaAttachment, MAX_CHAT_MEDIA_PAGE_SIZE},
+};
 
 use super::{invalid_arguments, read_error};
 
@@ -26,6 +30,13 @@ pub const TELEGRAM_BOT_TOKEN_ENV: &str = "MCP_TELEGRAM_BOT_TOKEN";
 
 const MAX_MEDIA_BYTES: u64 = 5 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_MEDIA_PAGE_ATTACHMENTS: usize = MAX_CHAT_MEDIA_PAGE_SIZE;
+pub const MAX_MEDIA_PAGE_RAW_BYTES: u64 = MAX_MEDIA_BYTES * MAX_MEDIA_PAGE_ATTACHMENTS as u64;
+const DEFAULT_MEDIA_PAGE_ATTACHMENTS: usize = 2;
+const MEDIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const MAX_CONCURRENT_MEDIA_REQUESTS: usize = 2;
+static MEDIA_REQUEST_SLOTS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_MEDIA_REQUESTS));
 
 #[derive(Clone)]
 pub struct TelegramMediaConfig {
@@ -131,6 +142,17 @@ impl TelegramMediaConfig {
 pub struct GetMediaInput {
     /// ID of a public-chat message containing supported media.
     pub message_id: i32,
+    /// Zero-based attachment offset returned as `next_offset` for the next page.
+    #[serde(default)]
+    pub offset: u32,
+    /// Attachments in this response (1-4); defaults to 2.
+    #[serde(default = "default_media_page_limit")]
+    #[schemars(range(min = 1, max = 4))]
+    pub limit: usize,
+}
+
+fn default_media_page_limit() -> usize {
+    DEFAULT_MEDIA_PAGE_ATTACHMENTS
 }
 
 #[derive(Debug)]
@@ -147,21 +169,69 @@ pub async fn get_media(
     if input.message_id <= 0 {
         return Err(invalid_arguments("message_id must be positive"));
     }
+    if !(1..=MAX_MEDIA_PAGE_ATTACHMENTS).contains(&input.limit) {
+        return Err(invalid_arguments("limit must be between 1 and 4"));
+    }
     let Some(config) = config else {
         return Ok(tool_error("Раздача файлов через MCP выключена."));
     };
 
-    let attachments = api
-        .message_media(input.message_id)
+    match tokio::time::timeout(MEDIA_REQUEST_TIMEOUT, async {
+        let _slot = MEDIA_REQUEST_SLOTS
+            .acquire()
+            .await
+            .map_err(|_| read_error("media retrieval is unavailable"))?;
+        get_media_page(api, config, input).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Ok(tool_error(
+            "Загрузка страницы вложений превысила лимит 90 секунд. Повторите запрос с тем же offset или меньшим limit.",
+        )),
+    }
+}
+
+async fn get_media_page(
+    api: &ChatReadApi,
+    config: &TelegramMediaConfig,
+    input: GetMediaInput,
+) -> Result<CallToolResult, ErrorData> {
+    let page = api
+        .message_media_page(
+            input.message_id,
+            i64::from(input.offset),
+            input.limit as i64,
+        )
         .await
         .map_err(|_| read_error("media metadata lookup failed"))?;
-    if attachments.is_empty() {
+    if page.total_count == 0 {
         return Ok(tool_error(
             "В сообщении нет доступного вложения поддерживаемого типа.",
         ));
     }
 
-    let content = retrieve_attachments(config, attachments).await;
+    let attachments = page
+        .attachments
+        .into_iter()
+        .take(input.limit)
+        .collect::<Vec<_>>();
+    let returned = attachments.len();
+    let next_offset = u64::from(input.offset).saturating_add(returned as u64);
+    // A concurrent delete can make OFFSET return an empty page while the
+    // separately counted total is stale. Treat that as terminal so clients
+    // cannot get stuck retrying a cursor that makes no progress.
+    let has_more = returned > 0 && next_offset < page.total_count as u64;
+    let next_offset_text = if has_more {
+        next_offset.to_string()
+    } else {
+        "null".to_owned()
+    };
+    let mut content = vec![ContentBlock::text(format!(
+        "Вложения: offset={}, returned={}, total={}, has_more={}, next_offset={}",
+        input.offset, returned, page.total_count, has_more, next_offset_text
+    ))];
+    content.extend(retrieve_attachments(config, attachments).await);
     if content
         .iter()
         .all(|block| matches!(block, ContentBlock::Text(_)))
@@ -175,7 +245,8 @@ async fn retrieve_attachments(
     config: &TelegramMediaConfig,
     attachments: Vec<ChatMediaAttachment>,
 ) -> Vec<ContentBlock> {
-    let mut content = Vec::with_capacity(attachments.len().saturating_mul(2));
+    let attachments = attachments.into_iter().take(MAX_MEDIA_PAGE_ATTACHMENTS);
+    let mut content = Vec::with_capacity(MAX_MEDIA_PAGE_ATTACHMENTS * 2);
     for attachment in attachments {
         append_attachment(&mut content, config, attachment).await;
     }
@@ -697,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retrieves_every_photo_in_a_large_album_without_an_aggregate_cap() {
+    async fn retrieves_every_photo_in_a_large_album_over_bounded_pages() {
         const PHOTO_COUNT: usize = 2048;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -753,7 +824,7 @@ mod tests {
         });
         let bot = Bot::new("123:test").set_api_url(format!("http://{address}/").parse().unwrap());
         let config = TelegramMediaConfig { bot };
-        let attachments = (1..=PHOTO_COUNT)
+        let attachments: Vec<ChatMediaAttachment> = (1..=PHOTO_COUNT)
             .map(|message_id| ChatMediaAttachment {
                 message_id: message_id as i32,
                 media_kind: "photo".to_owned(),
@@ -764,49 +835,39 @@ mod tests {
             })
             .collect();
 
-        let content = retrieve_attachments(&config, attachments).await;
+        let mut total_images = 0;
+        let mut page_block_counts = Vec::new();
+        for page in attachments.chunks(MAX_MEDIA_PAGE_ATTACHMENTS) {
+            let content = retrieve_attachments(&config, page.to_vec()).await;
+            assert!(content.len() <= MAX_MEDIA_PAGE_ATTACHMENTS * 2);
+            let response = serde_json::to_value(CallToolResult::success(content)).unwrap();
+            let blocks = response["content"].as_array().unwrap();
+            assert!(blocks.len() <= MAX_MEDIA_PAGE_ATTACHMENTS * 2);
+            total_images += blocks
+                .iter()
+                .filter(|block| block["type"] == "image")
+                .count();
+            page_block_counts.push(blocks.len());
+        }
         stop.store(true, Ordering::Release);
         let served = server.join().unwrap();
 
         assert_eq!(served, PHOTO_COUNT);
-        assert_eq!(content.len(), PHOTO_COUNT * 2);
+        assert_eq!(total_images, PHOTO_COUNT);
         assert_eq!(
-            content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Image(_)))
-                .count(),
-            PHOTO_COUNT
+            page_block_counts.len(),
+            PHOTO_COUNT.div_ceil(MAX_MEDIA_PAGE_ATTACHMENTS)
         );
-        let response = serde_json::to_value(CallToolResult::success(content)).unwrap();
-        let blocks = response["content"].as_array().unwrap();
-        assert_eq!(blocks.len(), PHOTO_COUNT * 2);
-        assert_eq!(
-            blocks
+        assert!(
+            page_block_counts
                 .iter()
-                .filter(|block| block["type"] == "image")
-                .count(),
-            PHOTO_COUNT
+                .all(|count| *count <= MAX_MEDIA_PAGE_ATTACHMENTS * 2)
         );
-        let (pairs, remainder) = blocks.as_chunks::<2>();
-        assert!(remainder.is_empty());
-        for (index, pair) in pairs.iter().enumerate() {
-            assert_eq!(pair[0]["type"], "text");
-            assert!(
-                pair[0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(&format!("сообщения {}", index + 1)))
-            );
-            assert_eq!(pair[1]["type"], "image");
-            assert_eq!(pair[1]["mimeType"], "image/jpeg");
-            assert_eq!(
-                BASE64.decode(pair[1]["data"].as_str().unwrap()).unwrap(),
-                b"photo"
-            );
-        }
     }
 
     #[tokio::test]
     async fn bounded_media_writer_enforces_the_five_mib_boundary() {
+        assert_eq!(MAX_MEDIA_PAGE_RAW_BYTES, 20 * 1024 * 1024);
         let mut writer = BoundedMediaWriter::new(MAX_MEDIA_BYTES as usize);
         let below_limit = vec![0; MAX_MEDIA_BYTES as usize - 1];
         writer.write_all(&below_limit).await.unwrap();

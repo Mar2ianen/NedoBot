@@ -38,23 +38,23 @@ pub(super) fn project(message: &RichMessage) -> RichProjection {
 /// user objects, coordinates, or media identifiers.
 pub fn public_projection(message: &RichMessage, offset: usize, limit: usize) -> Value {
     let limit = limit.clamp(1, PUBLIC_RICH_PAGE_MAX_BLOCKS);
-    let end = offset.saturating_add(limit).min(message.blocks.len());
     let mut budget = PublicRichBudget {
         nodes_left: PUBLIC_RICH_MAX_NODES,
         text_chars_left: PUBLIC_RICH_MAX_TEXT_CHARS,
     };
-    let blocks = if offset < message.blocks.len() {
-        public_blocks(&message.blocks[offset..end], 0, &mut budget)
+    let (blocks, consumed) = if offset < message.blocks.len() {
+        public_root_page(&message.blocks[offset..], limit, &mut budget)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
-    let has_more = end < message.blocks.len();
+    let next_offset = offset.saturating_add(consumed).min(message.blocks.len());
+    let has_more = next_offset < message.blocks.len();
     json!({
         "is_rtl": message.is_rtl,
         "blocks": blocks,
         "total_blocks": message.blocks.len(),
         "has_more": has_more,
-        "next_offset": has_more.then_some(end),
+        "next_offset": has_more.then_some(next_offset),
     })
 }
 
@@ -99,6 +99,29 @@ fn public_blocks(blocks: &[RichBlock], depth: usize, budget: &mut PublicRichBudg
         }
     }
     output
+}
+
+/// Project top-level blocks while keeping the cursor tied to roots actually
+/// visited. Nested content may be explicitly marked as omitted when a page's
+/// node/text budget runs out; the cursor continues at the next unvisited root.
+fn public_root_page(
+    blocks: &[RichBlock],
+    limit: usize,
+    budget: &mut PublicRichBudget,
+) -> (Vec<Value>, usize) {
+    let mut output = Vec::with_capacity(blocks.len().min(limit));
+    let mut consumed = 0;
+    for block in blocks.iter().take(limit) {
+        if !budget.node(0) {
+            break;
+        }
+        output.push(public_block(block, 1, budget));
+        consumed += 1;
+        if budget.nodes_left == 0 {
+            break;
+        }
+    }
+    (output, consumed)
 }
 
 fn public_caption(
@@ -990,6 +1013,63 @@ mod tests {
         let bounded = public_projection(&long, 0, 1);
         assert_eq!(bounded["blocks"][0]["text"]["truncated"], true);
         assert_eq!(bounded["blocks"][0]["text"]["omitted_chars"], 10);
+    }
+
+    #[test]
+    fn public_rich_cursor_advances_only_over_roots_actually_projected() {
+        let dense_table_cells = (0..10)
+            .map(|_| {
+                (0..64)
+                    .map(|index| {
+                        json!({"text":format!("cell-{index}"),"align":"left","valign":"top"})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let roots = (0..40)
+            .map(|index| {
+                if index == 0 {
+                    json!({"type":"table","cells":dense_table_cells.clone()})
+                } else {
+                    json!({"type":"paragraph","text":format!("root-{index}")})
+                }
+            })
+            .collect::<Vec<_>>();
+        let rich: RichMessage = serde_json::from_value(json!({"blocks":roots})).unwrap();
+
+        let first = public_projection(&rich, 0, PUBLIC_RICH_PAGE_MAX_BLOCKS);
+        assert_eq!(first["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(first["blocks"][0]["type"], "table");
+        assert!(first["blocks"][0].to_string().contains("projection_budget"));
+        assert_eq!(first["next_offset"], 1);
+
+        let mut offset = 0;
+        let mut visited = Vec::new();
+        while offset < rich.blocks.len() {
+            let page = public_projection(&rich, offset, PUBLIC_RICH_PAGE_MAX_BLOCKS);
+            let projected = page["blocks"].as_array().unwrap();
+            assert!(
+                !projected.is_empty(),
+                "every cursor page must make progress"
+            );
+            let next_offset = page["next_offset"]
+                .as_u64()
+                .map_or(rich.blocks.len(), |offset| offset as usize);
+            assert_eq!(
+                next_offset,
+                offset + projected.len(),
+                "the cursor must count only roots present in this page"
+            );
+            assert!(
+                next_offset > offset,
+                "the cursor must advance monotonically"
+            );
+            visited.extend(projected.iter().map(|block| block["type"].clone()));
+            offset = next_offset;
+        }
+        assert_eq!(offset, rich.blocks.len());
+        assert_eq!(visited.len(), rich.blocks.len());
+        assert_eq!(visited.iter().filter(|kind| *kind == "table").count(), 1);
     }
 
     #[test]

@@ -2,9 +2,9 @@ use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
 use super::types::{
-    ChatInteraction, ChatMediaAttachment, ChatMediaFlags, ChatMessage, ChatUserProfile,
-    MessageMatch, MessageSearchPage, MessageSearchRequest, RecentMessagesRequest,
-    SemanticSearchConfig,
+    ChatInteraction, ChatMediaAttachment, ChatMediaFlags, ChatMediaPage, ChatMessage,
+    ChatUserProfile, MAX_CHAT_MEDIA_PAGE_SIZE, MessageMatch, MessageSearchPage,
+    MessageSearchRequest, RecentMessagesRequest, SemanticSearchConfig,
 };
 
 use crate::features::memory::embedding::{
@@ -78,6 +78,96 @@ pub async fn message_media(
     .bind(message_ids)
     .fetch_all(pool)
     .await?)
+}
+
+pub async fn message_media_page(
+    pool: &PgPool,
+    chat_id: i64,
+    message_id: i32,
+    offset: i64,
+    limit: i64,
+) -> anyhow::Result<ChatMediaPage> {
+    anyhow::ensure!(offset >= 0, "media page offset must be non-negative");
+    anyhow::ensure!(
+        (1..=MAX_CHAT_MEDIA_PAGE_SIZE as i64).contains(&limit),
+        "media page limit must be between 1 and {MAX_CHAT_MEDIA_PAGE_SIZE}"
+    );
+    let target_group = sqlx::query_scalar::<_, Option<String>>(
+        "select media_group_id from mcp_private.telegram_media where chat_id = $1 and message_id = $2 limit 1",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(target_group) = target_group else {
+        return Ok(ChatMediaPage {
+            attachments: Vec::new(),
+            total_count: 0,
+        });
+    };
+
+    let (total_count, attachments) = if let Some(media_group_id) = target_group {
+        let total_count = sqlx::query_scalar::<_, i64>(
+            r#"
+            select count(*)::bigint
+            from mcp_private.telegram_media_group_members members
+            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
+            where members.chat_id = $1 and members.media_group_id = $2
+            "#,
+        )
+        .bind(chat_id)
+        .bind(&media_group_id)
+        .fetch_one(pool)
+        .await?;
+        let attachments = sqlx::query_as::<_, ChatMediaAttachment>(
+            r#"
+            select media.message_id, media.media_kind, media.file_id,
+                   media.file_size, media.file_name, media.mime_type
+            from mcp_private.telegram_media_group_members members
+            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
+            where members.chat_id = $1 and members.media_group_id = $2
+            order by media.message_id,
+                     case media.media_kind when 'photo' then 0 else 1 end,
+                     media.media_kind
+            limit $3 offset $4
+            "#,
+        )
+        .bind(chat_id)
+        .bind(media_group_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        (total_count, attachments)
+    } else {
+        let total_count = sqlx::query_scalar::<_, i64>(
+            "select count(*)::bigint from mcp_private.telegram_media_for_message($1, $2)",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_one(pool)
+        .await?;
+        let attachments = sqlx::query_as::<_, ChatMediaAttachment>(
+            r#"
+            select message_id, media_kind, file_id, file_size, file_name, mime_type
+            from mcp_private.telegram_media_for_message($1, $2)
+            order by case media_kind when 'photo' then 0 else 1 end, media_kind
+            limit $3 offset $4
+            "#,
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        (total_count, attachments)
+    };
+
+    Ok(ChatMediaPage {
+        attachments,
+        total_count,
+    })
 }
 
 #[derive(FromRow)]

@@ -6,6 +6,8 @@ use sqlx::{
     types::chrono::{DateTime, Utc},
 };
 
+pub const MAX_CHAT_MEDIA_PAGE_SIZE: usize = 4;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatReadScope {
     pub(crate) instance_id: String,
@@ -71,7 +73,7 @@ pub struct SemanticSearchConfig {
 
 /// Telegram file metadata for a bounded public-chat media attachment.
 /// This DTO stays inside the MCP server and is never serialized to public tools.
-#[derive(Clone, Debug, FromRow)]
+#[derive(Clone, Debug, Eq, PartialEq, FromRow)]
 pub struct ChatMediaAttachment {
     pub message_id: i32,
     pub media_kind: String,
@@ -79,6 +81,13 @@ pub struct ChatMediaAttachment {
     pub file_size: Option<i64>,
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
+}
+
+/// A bounded page of private attachment metadata for one public message/album.
+#[derive(Clone, Debug)]
+pub struct ChatMediaPage {
+    pub attachments: Vec<ChatMediaAttachment>,
+    pub total_count: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]

@@ -14,8 +14,9 @@ pub mod types;
 
 use catalog::PublicCatalog;
 use types::{
-    ChatInteraction, ChatMediaAttachment, ChatMessage, ChatReadScope, ChatUserProfile,
-    MessageSearchPage, MessageSearchRequest, RecentMessagesRequest, SemanticSearchConfig,
+    ChatInteraction, ChatMediaAttachment, ChatMediaPage, ChatMessage, ChatReadScope,
+    ChatUserProfile, MessageSearchPage, MessageSearchRequest, RecentMessagesRequest,
+    SemanticSearchConfig,
 };
 
 /// One scoped read-model shared by every MCP transport.
@@ -118,6 +119,23 @@ impl ChatReadApi {
     /// Retrieves only the attachment metadata needed to deliver supported media.
     pub async fn message_media(&self, message_id: i32) -> anyhow::Result<Vec<ChatMediaAttachment>> {
         service::message_media(&self.pool, self.scope.discussion_chat_id, message_id).await
+    }
+
+    /// Retrieves a bounded page of attachment metadata for one public message/album.
+    pub async fn message_media_page(
+        &self,
+        message_id: i32,
+        offset: i64,
+        limit: i64,
+    ) -> anyhow::Result<ChatMediaPage> {
+        service::message_media_page(
+            &self.pool,
+            self.scope.discussion_chat_id,
+            message_id,
+            offset,
+            limit,
+        )
+        .await
     }
 
     pub async fn recent_messages(
