@@ -14,6 +14,7 @@
 - Passed: HTTP middleware deadline regression for media calls (1 test).
 - Passed: `cargo fmt --all -- --check`, `cargo clippy --locked --lib -- -D warnings`, `cargo check --locked --lib`, and `git diff --check`.
 - Passed: `cargo test --locked --test chat_db_mcp --no-run`.
+- Full local `cargo test --locked --lib`: 781 passed, 16 ignored, 24 failed while creating temporary files with OS error 122 (`Disk quota exceeded`). The build directory was not cleaned.
 - Dependency graph uses one `teloxide-core 0.17.0-rc.3` source at the pinned teloxide PR #81 SHA.
 
 The local environment has no `TEST_DATABASE_URL`, production-snapshot URL, or running PostgreSQL service. The production-clone snapshot tests and disposable PostgreSQL integration tests were not run locally. No production database was accessed or substituted with synthetic data.
