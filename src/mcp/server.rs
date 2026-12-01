@@ -629,52 +629,71 @@ mod tests {
             );
             anyhow::ensure!(visible.content.iter().any(|block| matches!(block, rmcp::model::ContentBlock::Image(_))));
 
-            let mut offset = 0_u64;
-            let mut received_album_ids = Vec::new();
-            loop {
-                let album = client
-                    .call_tool(
+            let mut received_album_ids = std::collections::BTreeSet::new();
+            let page_size = media::MAX_MEDIA_PAGE_ATTACHMENTS as u64;
+            anyhow::ensure!(ALBUM_PHOTO_COUNT % (page_size as usize * 2) == 0);
+            for offset in (0..ALBUM_PHOTO_COUNT as u64).step_by(page_size as usize * 2) {
+                let next_offset = offset + page_size;
+                let page_call = |page_offset| {
+                    client.call_tool(
                         CallToolRequestParams::new("chat.get_media").with_arguments(
-                            serde_json::json!({"message_id": album_message_ids[0], "offset": offset, "limit": media::MAX_MEDIA_PAGE_ATTACHMENTS})
+                            serde_json::json!({"message_id": album_message_ids[0], "offset": page_offset, "limit": media::MAX_MEDIA_PAGE_ATTACHMENTS})
                                 .as_object().unwrap().clone(),
                         ),
                     )
-                    .await?;
-                anyhow::ensure!(!album.is_error.unwrap_or(false));
-                let album_json = serde_json::to_value(&album)?;
-                let album_blocks = album_json["content"].as_array().context("album tool result must contain MCP content blocks")?;
-                anyhow::ensure!(album_blocks.len() <= 1 + media::MAX_MEDIA_PAGE_ATTACHMENTS * 2, "media page exceeded its response block budget");
-                let summary = album_blocks.first().and_then(|block| block["text"].as_str()).context("media page summary is missing")?;
-                anyhow::ensure!(summary.contains(&format!("offset={offset}")));
-                anyhow::ensure!(
-                    !album_blocks.is_empty() && (album_blocks.len() - 1) % 2 == 0,
-                    "album label/image blocks must pair"
-                );
-                for pair in album_blocks[1..].chunks(2) {
-                    anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
-                    anyhow::ensure!(pair[0]["type"] == "text");
-                    let label = pair[0]["text"].as_str().context("media label must be text")?;
-                    let id = album_message_ids.iter().copied().find(|id| label.contains(&format!("сообщения {id}"))).context("page returned an unknown album message")?;
-                    anyhow::ensure!(!received_album_ids.contains(&id), "pagination returned a duplicate album message");
-                    received_album_ids.push(id);
-                    anyhow::ensure!(pair[1]["type"] == "image");
-                    anyhow::ensure!(pair[1]["mimeType"] == "image/jpeg");
-                    anyhow::ensure!(pair[1]["data"].as_str().is_some_and(|data| !data.is_empty()));
+                };
+                let (first_page, second_page) =
+                    tokio::try_join!(page_call(offset), page_call(next_offset))?;
+                for (page_offset, album) in [(offset, first_page), (next_offset, second_page)] {
+                    anyhow::ensure!(!album.is_error.unwrap_or(false));
+                    let album_json = serde_json::to_value(&album)?;
+                    let album_blocks = album_json["content"].as_array().context("album tool result must contain MCP content blocks")?;
+                    anyhow::ensure!(album_blocks.len() <= 1 + media::MAX_MEDIA_PAGE_ATTACHMENTS * 2, "media page exceeded its response block budget");
+                    let summary = album_blocks.first().and_then(|block| block["text"].as_str()).context("media page summary is missing")?;
+                    anyhow::ensure!(summary.contains(&format!("offset={page_offset}")));
+                    anyhow::ensure!(
+                        !album_blocks.is_empty() && (album_blocks.len() - 1) % 2 == 0,
+                        "album label/image blocks must pair"
+                    );
+                    for pair in album_blocks[1..].chunks(2) {
+                        anyhow::ensure!(pair.len() == 2, "album label/image blocks must pair");
+                        anyhow::ensure!(pair[0]["type"] == "text");
+                        let label = pair[0]["text"].as_str().context("media label must be text")?;
+                        let id = label
+                            .split("сообщения ")
+                            .nth(1)
+                            .and_then(|value| value.split_whitespace().next())
+                            .context("media label must contain its message id")?
+                            .parse::<i32>()?;
+                        anyhow::ensure!(
+                            album_message_ids.binary_search(&id).is_ok(),
+                            "page returned an unknown album message"
+                        );
+                        anyhow::ensure!(
+                            received_album_ids.insert(id),
+                            "pagination returned a duplicate album message"
+                        );
+                        anyhow::ensure!(pair[1]["type"] == "image");
+                        anyhow::ensure!(pair[1]["mimeType"] == "image/jpeg");
+                        anyhow::ensure!(pair[1]["data"].as_str().is_some_and(|data| !data.is_empty()));
+                    }
+                    if page_offset + page_size < ALBUM_PHOTO_COUNT as u64 {
+                        let returned_offset = summary
+                            .split("next_offset=")
+                            .nth(1)
+                            .and_then(|value| value.split([',', ' ']).next())
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .context("next_offset is missing from non-final media page")?;
+                        anyhow::ensure!(returned_offset == page_offset + page_size);
+                    } else {
+                        anyhow::ensure!(summary.contains("has_more=false"));
+                    }
                 }
-                if summary.contains("has_more=false") {
-                    break;
-                }
-                let next_offset = summary
-                    .split("next_offset=")
-                    .nth(1)
-                    .and_then(|value| value.split([',', ' ']).next())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .context("next_offset is missing from non-final media page")?;
-                anyhow::ensure!(next_offset > offset, "media pagination must make progress");
-                offset = next_offset;
             }
             anyhow::ensure!(received_album_ids.len() == ALBUM_PHOTO_COUNT);
-            anyhow::ensure!(received_album_ids == album_message_ids);
+            anyhow::ensure!(
+                received_album_ids.into_iter().collect::<Vec<_>>() == album_message_ids
+            );
 
             for inaccessible_id in [hidden_id, foreign_id] {
                 let result = client
