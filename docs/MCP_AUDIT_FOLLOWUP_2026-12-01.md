@@ -9,7 +9,7 @@
 
 ## Local verification
 
-- Passed: bounded 2,048-photo retrieval regression across pages (1 test; 131.31 seconds).
+- Passed: bounded 128-photo retrieval regression across pages; the separate ignored RMCP/PostgreSQL test still exercises 2,048 photos through the actual paginated tool path.
 - Passed: RichMessage root cursor regression (1 test).
 - Passed: HTTP middleware deadline regression for media calls (1 test).
 - Passed: `cargo fmt --all -- --check`, `cargo clippy --locked --lib -- -D warnings`, `cargo check --locked --lib`, and `git diff --check`.
