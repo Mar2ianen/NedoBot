@@ -384,6 +384,7 @@ pub fn plan(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "moderation")]
     fn example_desired() -> DesiredConfig {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -392,6 +393,7 @@ mod tests {
         DesiredConfig::from_path(std::path::Path::new(path)).expect("example profile is valid")
     }
 
+    #[cfg(feature = "moderation")]
     fn example_document() -> toml::Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -402,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "moderation")]
     fn example_profile_yields_names_only_secrets_and_scope() {
         let desired = example_desired();
         let names = required_secret_names(&desired);
@@ -416,6 +419,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "moderation")]
     fn plan_against_identical_observed_document_is_empty_and_deterministic() {
         let desired = example_desired();
         let document = example_document();
@@ -434,6 +438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "moderation")]
     fn plan_reports_sorted_leaf_changes_and_redacts_secret_values() {
         let desired = example_desired();
         let document = example_document();
@@ -480,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "moderation")]
     fn plan_flags_scope_drift_as_manual_gated() {
         let desired = example_desired();
         let document = example_document();
@@ -503,6 +509,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "moderation")]
     fn plan_redacts_secrets_in_subtrees_arrays_and_urls() {
         let desired = example_desired();
         let document = example_document();
