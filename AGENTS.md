@@ -115,6 +115,7 @@ migrations/                            — sqlx compile-time миграции
 | `/bottommsg [-r\|-p] [-e]` | 20 самых молчаливых |
 | `/userstats <id\|username> [-r\|-p] [-e]` | Карточка пользователя |
 | `/userstatus <id\|username> [-r\|-p] [-e]` | Alias /userstats |
+| `/me [-r\|-p] [-e]` | Своя статистика; явная цель `/me <id\|username>` — как /userstats, reply-автор игнорируется |
 | `/transcribe` | Расшифровать voice, audio или кружок в reply |
 | `/forget` | Забыть личную память диалога |
 | `/notspam` | Пометить сообщение как не спам (reviewer) |

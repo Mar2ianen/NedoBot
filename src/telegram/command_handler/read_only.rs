@@ -51,7 +51,8 @@ fn route_kind(command: &Command) -> Option<ReadOnlyRoute> {
         | Command::TopReact(_)
         | Command::BottomMsg(_)
         | Command::UserStats(_)
-        | Command::UserStatus(_) => Some(ReadOnlyRoute::Statistics),
+        | Command::UserStatus(_)
+        | Command::Me(_) => Some(ReadOnlyRoute::Statistics),
         _ => None,
     }
 }
@@ -157,6 +158,7 @@ mod tests {
             ("/topword благодарю -p", ReadOnlyRoute::Statistics),
             ("/userstats @vasya -e", ReadOnlyRoute::Statistics),
             ("/userstatus 123 -r", ReadOnlyRoute::Statistics),
+            ("/me -e", ReadOnlyRoute::Statistics),
         ];
 
         for (text, expected_route) in cases {
