@@ -1100,6 +1100,16 @@ fn generate_math_challenge(id: Uuid) -> MathChallenge {
     }
 }
 
+#[cfg(feature = "mcp-http-fuzz")]
+pub mod fuzz_support {
+    use super::parse_callback_data;
+    use uuid::Uuid;
+
+    pub fn parse_rc_callback(data: &str) -> Option<(Uuid, i16)> {
+        parse_callback_data(data)
+    }
+}
+
 fn parse_callback_data(data: &str) -> Option<(Uuid, i16)> {
     let mut parts = data.split(':');
     if parts.next()? != "rc" {
