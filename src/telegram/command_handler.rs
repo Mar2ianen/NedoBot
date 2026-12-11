@@ -99,12 +99,7 @@ pub async fn handle_command(
             | Command::UserStatus(_)
             | Command::Me(_)
     );
-    // Private chats have no managed chat to scope statistics to; they use
-    // the primary discussion chat as the read scope (see CommandContext).
-    if is_stats_command
-        && !msg.chat.is_private()
-        && !managed_chat_allows(config, msg.chat.id.0, |chat| chat.stats)
-    {
+    if is_stats_command && !stats_available(config, msg.chat.id.0, msg.chat.is_private()) {
         return Ok(());
     }
     #[cfg(feature = "moderation")]
@@ -244,9 +239,15 @@ async fn send_command_reply_html_for_args(
         .map(Some)
 }
 
-fn command_descriptions(config: &crate::config::Config, chat_id: i64) -> String {
+fn stats_available(config: &crate::config::Config, chat_id: i64, is_private: bool) -> bool {
+    let source_chat =
+        read_only::stats_scope_chat_id(config.discussion_chat_id, chat_id, is_private);
+    managed_chat_allows(config, source_chat, |chat| chat.stats)
+}
+
+fn command_descriptions(config: &crate::config::Config, chat_id: i64, is_private: bool) -> String {
     let descriptions = Command::descriptions().to_string();
-    let hidden = hidden_help_commands(config, chat_id);
+    let hidden = hidden_help_commands(config, chat_id, is_private);
     if hidden.is_empty() {
         return descriptions;
     }
@@ -264,16 +265,16 @@ fn command_descriptions(config: &crate::config::Config, chat_id: i64) -> String 
 /// Commands whose dispatch gate rejects this chat/instance, so `/help` must
 /// not advertise them. Mirrors the gates in the command handlers; visibility
 /// here never grants authorization.
-fn hidden_help_commands(config: &crate::config::Config, chat_id: i64) -> Vec<&'static str> {
+fn hidden_help_commands(
+    config: &crate::config::Config,
+    chat_id: i64,
+    is_private: bool,
+) -> Vec<&'static str> {
     let mut hidden = Vec::new();
-    // Help is only reachable in a managed chat or a private chat, so an
-    // unmanaged chat id here means private.
-    let is_private = config.chat_by_id(chat_id).is_none();
 
-    // Pure diagnostics are never advertised; /help is identical in groups
-    // and private chats.
+    // Never advertise pure diagnostics.
     hidden.extend(["/db", "/emoji_ids"]);
-    if !is_private && !config.chat_allows(chat_id, |chat| chat.stats) {
+    if !stats_available(config, chat_id, is_private) {
         hidden.extend([
             "/stats_day",
             "/stats_week",
@@ -1691,8 +1692,12 @@ mod tests {
         }
     }
 
-    fn help_command_tokens(config: &crate::config::Config, chat_id: i64) -> Vec<String> {
-        command_descriptions(config, chat_id)
+    fn help_command_tokens(
+        config: &crate::config::Config,
+        chat_id: i64,
+        is_private: bool,
+    ) -> Vec<String> {
+        command_descriptions(config, chat_id, is_private)
             .lines()
             .filter_map(|line| {
                 line.split_whitespace()
@@ -1725,7 +1730,7 @@ mod tests {
     #[test]
     fn help_for_stats_only_chat_lists_only_available_commands() {
         let config = stats_only_config();
-        let tokens = help_command_tokens(&config, -1002);
+        let tokens = help_command_tokens(&config, -1002, false);
         for expected in ["/help", "/me", "/userstats", "/stats_day", "/topmsg"] {
             assert!(tokens.iter().any(|token| token == expected), "{expected}");
         }
@@ -1761,7 +1766,7 @@ mod tests {
             .get_mut("main")
             .expect("test community must define main chat")
             .stats = false;
-        let tokens = help_command_tokens(&config, -1002);
+        let tokens = help_command_tokens(&config, -1002, false);
         assert!(tokens.iter().any(|token| token == "/help"));
         for unexpected in ["/me", "/userstats", "/stats_day"] {
             assert!(
@@ -1774,9 +1779,10 @@ mod tests {
     #[test]
     fn help_lists_stats_commands_in_private_chat() {
         let config = stats_only_config();
-        // An unmanaged chat id is a private chat: statistics there read the
-        // primary discussion chat scope, so they must stay listed.
-        let tokens = help_command_tokens(&config, 5939287960);
+        // Private chats read the enabled discussion scope, regardless of sender.
+        assert!(stats_available(&config, 12345, true));
+        assert!(!stats_available(&config, -1003, false));
+        let tokens = help_command_tokens(&config, 12345, true);
         for expected in ["/me", "/userstats", "/stats_day", "/topmsg"] {
             assert!(tokens.iter().any(|token| token == expected), "{expected}");
         }
@@ -1795,6 +1801,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn help_hides_private_stats_when_discussion_stats_are_disabled() {
+        let mut config = stats_only_config();
+        config.community.chats.get_mut("main").unwrap().stats = false;
+        assert!(!stats_available(&config, 12345, true));
+        let tokens = help_command_tokens(&config, 12345, true);
+        assert!(tokens.iter().any(|token| token == "/help"));
+        for command in ["/me", "/userstats", "/stats_day", "/topmsg"] {
+            assert!(!tokens.iter().any(|token| token == command), "{command}");
+        }
+    }
+
     #[cfg(feature = "ask")]
     #[test]
     fn help_lists_ask_commands_when_ask_enabled_for_chat() {
@@ -1806,7 +1824,7 @@ mod tests {
             .get_mut("main")
             .expect("test community must define main chat")
             .ask = true;
-        let tokens = help_command_tokens(&config, -1002);
+        let tokens = help_command_tokens(&config, -1002, false);
         assert!(tokens.iter().any(|token| token == "/ask"));
         assert!(tokens.iter().any(|token| token == "/chat_note"));
     }
@@ -1822,7 +1840,7 @@ mod tests {
             .get_mut("main")
             .expect("test community must define main chat")
             .voice = true;
-        let tokens = help_command_tokens(&config, -1002);
+        let tokens = help_command_tokens(&config, -1002, false);
         assert!(tokens.iter().any(|token| token == "/transcribe"));
     }
 
