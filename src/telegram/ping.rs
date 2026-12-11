@@ -119,15 +119,9 @@ pub async fn handle(
             }
         });
     }
-    let diagnostics_started = Instant::now();
-
     // The initial message was delivered before a single probe started.
     let mut changes = health.subscribe();
     health.refresh(state.pool.clone(), state.config.clone());
-    #[cfg(feature = "ask")]
-    if mode == Mode::Probe && state.config.ask_enabled {
-        health.probe_agent_mcp(state.config.clone());
-    }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut last_rendered = first;
@@ -154,11 +148,7 @@ pub async fn handle(
     }
 
     let final_snapshot = health.snapshot();
-    let mut final_text = render(&final_snapshot, state, mode, true, Some(send_ms));
-    final_text.push_str(&format!(
-        "\nДиагностика: {} мс",
-        crate::features::health::milliseconds(diagnostics_started.elapsed())
-    ));
+    let final_text = render(&final_snapshot, state, mode, true, Some(send_ms));
     match tokio::time::timeout(Duration::from_secs(2), drafter.finish(rich(final_text))).await {
         Ok(Ok(_)) => {}
         Ok(Err(_)) | Err(_) => {
@@ -207,6 +197,18 @@ fn sample_line(
     format!("{name}: {}{latency}{detail}", status.text())
 }
 
+fn ping_title(state: &AppState) -> String {
+    let username = state
+        .telegram_bot_identity
+        .as_ref()
+        .and_then(|identity| identity.username.as_deref())
+        .filter(|username| !username.is_empty());
+    match username {
+        Some(username) => format!("<b>@{} · /ping</b>", escape_html(username)),
+        None => "<b>/ping</b>".to_owned(),
+    }
+}
+
 fn render(
     snapshot: &HealthSnapshot,
     state: &AppState,
@@ -216,7 +218,7 @@ fn render(
 ) -> String {
     let full = mode != Mode::Public;
     let mut lines = Vec::with_capacity(48);
-    lines.push("<b>NedoBot · /ping</b>".to_owned());
+    lines.push(ping_title(state));
     let secs = snapshot.uptime.as_secs();
     lines.push(format!(
         "Uptime: {}ч {:02}м {:02}с",
@@ -255,14 +257,16 @@ fn render(
         total.saturating_sub(stopped),
         total
     ));
-    let busy_slots = state
-        .config
-        .ask_max_concurrency
-        .saturating_sub(state.ask_slots.available_permits());
-    lines.push(format!(
-        "Agent /ask: {busy_slots}/{} active",
-        state.config.ask_max_concurrency
-    ));
+    if state.config.ask_enabled {
+        let busy_slots = state
+            .config
+            .ask_max_concurrency
+            .saturating_sub(state.ask_slots.available_permits());
+        lines.push(format!(
+            "Agent /ask: {busy_slots}/{} active",
+            state.config.ask_max_concurrency
+        ));
+    }
 
     if full {
         for (name, id) in [
@@ -295,28 +299,9 @@ fn render(
             ));
         }
     }
-    if state.config.ask_enabled {
-        lines.push(sample_line(
-            "Agent MCP",
-            "agent_mcp",
-            snapshot,
-            full,
-            final_frame,
-        ));
-    } else {
-        lines.push("Agent MCP: DISABLED".to_owned());
-    }
     if full {
         lines.push(sample_line("LLM", "llm", snapshot, true, final_frame));
-        lines.push(sample_line(
-            "Search MCP",
-            "search_mcp",
-            snapshot,
-            true,
-            final_frame,
-        ));
     }
-    lines.push("Public MCP HTTP: UNKNOWN (отдельный процесс)".to_owned());
 
     let has_error = snapshot
         .workers
@@ -361,9 +346,6 @@ fn render(
         "OK / наблюдаемые компоненты"
     };
     lines.push(format!("<b>Итог: {overall}</b>"));
-    if final_frame {
-        lines.push("Проверка завершена".to_owned());
-    }
     lines.join("\n")
 }
 
@@ -385,6 +367,58 @@ mod tests {
         let health = HealthRegistry::new();
         let snapshot = health.snapshot();
         assert!(sample_line("DB", "postgres", &snapshot, true, true).contains("UNKNOWN"));
+    }
+
+    fn ping_state(ask_enabled: bool, username: Option<&str>) -> AppState {
+        let mut config = crate::config::test_config();
+        config.ask_enabled = ask_enabled;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost:5432/test")
+            .expect("lazy pool must not connect");
+        let state = AppState::new(pool, config);
+        match username {
+            Some(username) => state.with_telegram_bot_identity(crate::state::TelegramBotIdentity {
+                user_id: 1,
+                username: Some(username.to_string()),
+            }),
+            None => state,
+        }
+    }
+
+    #[tokio::test]
+    async fn public_ping_title_uses_bot_username_without_brand() {
+        let state = ping_state(false, Some("Linus_ai"));
+        assert_eq!(ping_title(&state), "<b>@Linus_ai · /ping</b>");
+    }
+
+    #[tokio::test]
+    async fn public_ping_title_without_identity_is_plain() {
+        let state = ping_state(false, None);
+        assert_eq!(ping_title(&state), "<b>/ping</b>");
+    }
+
+    #[tokio::test]
+    async fn public_ping_hides_agent_and_mcp_lines_when_ask_disabled() {
+        let state = ping_state(false, Some("Linus_ai"));
+        let snapshot = HealthRegistry::new().snapshot();
+        let text = render(&snapshot, &state, Mode::Public, true, Some(5));
+        assert!(text.starts_with("<b>@Linus_ai · /ping</b>"));
+        assert!(!text.contains("MCP"), "{text}");
+        assert!(!text.contains("Agent"), "{text}");
+        assert!(!text.contains("NedoBot"), "{text}");
+        assert!(!text.contains("Проверка завершена"), "{text}");
+        assert!(text.contains("Итог:"));
+    }
+
+    #[tokio::test]
+    async fn ping_shows_ask_line_only_when_ask_enabled_and_never_mcp() {
+        let state = ping_state(true, None);
+        let snapshot = HealthRegistry::new().snapshot();
+        for mode in [Mode::Public, Mode::Full] {
+            let text = render(&snapshot, &state, mode, true, Some(5));
+            assert!(text.contains("Agent /ask:"), "{text}");
+            assert!(!text.contains("MCP"), "{text}");
+        }
     }
 
     #[test]
