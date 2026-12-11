@@ -2,7 +2,7 @@
 //!
 //! Instead of one `format!` with twenty positional arguments, renderers build
 //! `Section`s row by row and let each dialect emit them. Labels come from
-//! [`StatsStrings`]; values are pre-formatted fragments owned by the caller.
+//! [`super::strings::StatsStrings`]; values are pre-formatted fragments owned by the caller.
 
 /// One `label: value` row. Both parts are already final strings; escaping is
 /// the caller's job (values) or unnecessary (static labels).
