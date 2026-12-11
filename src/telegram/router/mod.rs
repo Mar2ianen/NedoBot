@@ -210,6 +210,115 @@ mod tests {
             .await
     }
 
+    /// Grammar-matrix property: input is assembled from independent
+    /// components (command name x address suffix x args); acceptance is
+    /// derived from the spec — suffix must eq-ignore-case match the primary
+    /// username or an active alias, empty suffix rejects — and the parsed
+    /// value must equal a direct `Command::parse` with the written suffix.
+    #[test]
+    fn generated_command_headers_follow_addressing_grammar() {
+        use teloxide::utils::command::BotCommands as _;
+
+        let mut me = test_me();
+        me.active_usernames = Some(vec!["Alias_Bot".to_owned()]);
+        let names = me
+            .username_opt()
+            .into_iter()
+            .chain(me.active_usernames.iter().flatten().map(String::as_str))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        let commands = ["/ping", "/db", "/help", "/unknown-command", "/stats_day"];
+        let suffixes = [
+            "",
+            "@nedobot",
+            "@NEDOBOT",
+            "@NeDoBoT",
+            "@alias_bot",
+            "@ALIAS_BOT",
+            "@other_bot",
+            "@",
+            "@😀",
+            "@nedobotx",
+        ];
+        let args = ["", " hello", " 😀\nsecond line", " 42"];
+
+        for command in commands {
+            for suffix in suffixes {
+                for tail in args {
+                    let text = format!("{command}{suffix}{tail}");
+                    let message: Message = serde_json::from_value(message_value(&text)).unwrap();
+                    let accepted = suffix.is_empty()
+                        || suffix
+                            .strip_prefix('@')
+                            .is_some_and(|addressed| !addressed.is_empty())
+                            && names
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(&suffix[1..]));
+                    let expected = if accepted {
+                        let username = suffix.strip_prefix('@').unwrap_or("");
+                        super::super::commands::Command::parse(&text, username).ok()
+                    } else {
+                        None
+                    };
+                    // Command has no PartialEq/Debug: compare variant
+                    // identity via discriminant AND the String payload of
+                    // the payload-carrying variants in this matrix
+                    // (Ping/StatsDay), so truncating the text before
+                    // Command::parse cannot survive silently.
+                    fn payload(command: &super::super::commands::Command) -> Option<&str> {
+                        use super::super::commands::Command;
+                        match command {
+                            Command::Ping(args) | Command::StatsDay(args) => Some(args),
+                            _ => None,
+                        }
+                    }
+                    let actual = parse_bot_command(message, me.clone());
+                    assert_eq!(
+                        actual.as_ref().map(std::mem::discriminant),
+                        expected.as_ref().map(std::mem::discriminant),
+                        "text={text:?}"
+                    );
+                    assert_eq!(
+                        actual.as_ref().and_then(payload),
+                        expected.as_ref().and_then(payload),
+                        "payload text={text:?}"
+                    );
+
+                    // Case-flip of the suffix must not change acceptance.
+                    if suffix.len() > 1 {
+                        let flipped = format!(
+                            "{command}@{}",
+                            suffix[1..]
+                                .chars()
+                                .map(|ch| {
+                                    if ch.is_ascii_lowercase() {
+                                        ch.to_ascii_uppercase()
+                                    } else {
+                                        ch.to_ascii_lowercase()
+                                    }
+                                })
+                                .collect::<String>()
+                        );
+                        let flipped_text = format!("{flipped}{tail}");
+                        let flipped_message: Message =
+                            serde_json::from_value(message_value(&flipped_text)).unwrap();
+                        assert_eq!(
+                            parse_bot_command(flipped_message, me.clone()).is_some(),
+                            expected.is_some(),
+                            "case-flip text={flipped_text:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for text in ["/", "/@", "@", "/ping@😀", "   ", "plain text"] {
+            let message: Message = serde_json::from_value(message_value(text)).unwrap();
+            assert!(parse_bot_command(message, me.clone()).is_none(), "{text:?}");
+        }
+    }
+
     #[test]
     fn addressed_commands_accept_active_aliases_without_requiring_primary_username() {
         let mut me = test_me();

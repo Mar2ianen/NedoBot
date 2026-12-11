@@ -705,6 +705,113 @@ mod tests {
     }
 
     #[test]
+    fn generated_callback_strings_follow_report_grammar() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        fn oracle(data: &str) -> Option<(i64, ReportAction)> {
+            let parts: Vec<&str> = data.split(':').collect();
+            if parts.len() != 3 || parts[0] != "report" {
+                return None;
+            }
+            let id: i64 = parts[1].parse().ok()?;
+            if id <= 0 {
+                return None;
+            }
+            match parts[2] {
+                "accept" => Some((id, ReportAction::Accept)),
+                "reject" => Some((id, ReportAction::Reject)),
+                _ => None,
+            }
+        }
+
+        // Half the cases are structurally valid-shaped triplets so the
+        // Some branches (accept AND reject) are hit on every run; the
+        // other half is arbitrary soup checked against the same oracle.
+        let near_valid = (
+            prop_oneof![Just("report".to_owned()), Just("spam_review".to_owned())],
+            prop_oneof![
+                (1_i64..=i64::MAX).prop_map(|id| id.to_string()),
+                (1_i64..=1000).prop_map(|id| format!("0{id}")),
+                Just("0".to_owned()),
+                Just("-1".to_owned()),
+            ],
+            prop_oneof![
+                Just("accept".to_owned()),
+                Just("reject".to_owned()),
+                Just("spam".to_owned()),
+                Just("".to_owned()),
+            ],
+            prop_oneof![Just("".to_owned()), Just(":x".to_owned())],
+        )
+            .prop_map(|(prefix, id, action, extra)| format!("{prefix}:{id}:{action}{extra}"));
+        let fragments = prop_oneof![
+            Just("report".to_owned()),
+            Just("spam_review".to_owned()),
+            Just("".to_owned()),
+            Just("0".to_owned()),
+            Just("-1".to_owned()),
+            Just("042".to_owned()),
+            Just("accept".to_owned()),
+            Just("reject".to_owned()),
+            ".*",
+        ];
+        let soup = proptest::collection::vec(fragments, 0..=5).prop_map(|parts| parts.join(":"));
+        let always_valid = (
+            (1_i64..=i64::MAX).prop_map(|id| id.to_string()),
+            prop_oneof![Just("accept".to_owned()), Just("reject".to_owned())],
+        )
+            .prop_map(|(id, action)| format!("report:{id}:{action}"));
+        let strategy = prop_oneof![3 => always_valid, 2 => near_valid, 1 => soup];
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08);
+        let mut runner = TestRunner::new(Config {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let accepted = std::cell::Cell::new(0_usize);
+        let rejected_action = std::cell::Cell::new(0_usize);
+        runner
+            .run(&strategy, |data| {
+                let expected = oracle(&data);
+                if let Some((_, action)) = expected {
+                    accepted.set(accepted.get() + 1);
+                    if action == ReportAction::Reject {
+                        rejected_action.set(rejected_action.get() + 1);
+                    }
+                }
+                prop_assert_eq!(parse_callback(&data), expected);
+                Ok(())
+            })
+            .expect("generated report callback property");
+        // Guard against a vacuous generator: both actions must be exercised.
+        assert!(
+            accepted.get() > 100,
+            "valid triplets hit only {}/512",
+            accepted.get()
+        );
+        assert!(
+            rejected_action.get() > 20,
+            "reject branch hit {}/512",
+            rejected_action.get()
+        );
+        assert_eq!(
+            parse_callback("report:42:reject"),
+            Some((42, ReportAction::Reject))
+        );
+        assert_eq!(parse_callback("spam_review:42:accept"), None);
+    }
+
+    #[test]
     fn enforces_reporter_rate_limit_contract() {
         assert_eq!(MAX_REPORTS_PER_WINDOW, 1);
         assert_eq!(REPORT_WINDOW_MINUTES, 10);
