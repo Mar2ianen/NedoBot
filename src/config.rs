@@ -1432,7 +1432,9 @@ where
         .map_err(|_| anyhow::anyhow!("{key} must be {expected}"))
 }
 
-fn community_config_from_profiles(profiles: &LlmProfiles) -> anyhow::Result<CommunityConfig> {
+pub(crate) fn community_config_from_profiles(
+    profiles: &LlmProfiles,
+) -> anyhow::Result<CommunityConfig> {
     let instance = profiles
         .instance
         .clone()
@@ -1779,7 +1781,10 @@ fn validate_telegram_id_model(name: &str, model: &TelegramIdRiskModel) -> anyhow
     Ok(())
 }
 
-fn primary_chat_id(community: &CommunityConfig, registry: &ChatRegistry) -> anyhow::Result<i64> {
+pub(crate) fn primary_chat_id(
+    community: &CommunityConfig,
+    registry: &ChatRegistry,
+) -> anyhow::Result<i64> {
     if let Some(route) = primary_first_comment_route(community, registry) {
         return registry
             .chat_by_key(community, &route.discussion_chat)
@@ -1795,7 +1800,7 @@ fn primary_chat_id(community: &CommunityConfig, registry: &ChatRegistry) -> anyh
         .ok_or_else(|| anyhow::anyhow!("community must define a managed chat"))
 }
 
-fn primary_first_comment_route<'a>(
+pub(crate) fn primary_first_comment_route<'a>(
     community: &'a CommunityConfig,
     registry: &'a ChatRegistry,
 ) -> Option<&'a crate::config_file::FirstCommentRoute> {
