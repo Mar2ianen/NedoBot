@@ -155,6 +155,13 @@ managed chat явно отклоняется до старта MCP retrieval. О
    таблица `mcp_private.instance_scope` останется закрыта. Миграция сохраняет прежний
    NedoNews scope при upgrade уже существующей базы; она не угадывает scope новой
    базы. У новой базы должен быть собственный набор таблиц и reviewed views.
+   Миграции **не** выдают column-гранты на `telegram_message_embeddings_gemma2`
+   (и v1-таблицу), которые нужны semantic-части `chat.search_messages`: без них
+   любой поиск падает с permission denied, хотя lexical-выборки работают.
+   Выполните этот фрагмент из `deploy/nedonews-mcp/bootstrap-role.sql` для новой
+   базы: `grant select (chat_id, message_id, embedding, embedding_model, status)
+   on table public.telegram_message_embeddings_gemma2 to nedobot_mcp_ro;`
+   (аналогично для `..._gemma`, если таблица существует).
 2. Создайте отдельный LLM/community profile (например, для `community_a`) с
    уникальным `[instance].id`, его discussion chat ID в primary `[chats.*]` и
    source channel ID в route при наличии. Добавьте Telegram token в секретное
