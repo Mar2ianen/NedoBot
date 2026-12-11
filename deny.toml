@@ -1,5 +1,6 @@
 [advisories]
 ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono marked unmaintained (notice only, no vulnerability and no patched release). chrono 0.4 is still required by the locked sqlx chrono feature and existing formatting call sites; new code uses jiff. Revisit when sqlx drops the chrono feature or a maintained fork/replacement is adopted deliberately; do not treat this as a vulnerability exception." },
     { id = "RUSTSEC-2026-0459", reason = "Temporary, narrowly scoped exception: SQLx 0.9.0 caps libsqlite3-sys below the patched 0.39 line. Keep SQLite behavior unchanged and use SQLx's bundled SQLite. The advisory requires an attacker-controlled database and sibling WAL file; the reputation DB and WAL are in a service-user-owned 0700 directory, mode 0600, and are written only by the two trusted bot processes. Telegram/user content cannot select or write these files. Revisit when SQLx accepts libsqlite3-sys >=0.39; do not ignore other advisories." },
 ]
 
