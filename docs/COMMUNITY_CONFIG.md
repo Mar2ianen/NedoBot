@@ -217,7 +217,12 @@ HTTP/public MCP по умолчанию выключен. Для отдельн�
 можно включить только явным `[public_mcp] enabled = true` в профиле; HTTP
 bootstrap проверит профиль и совпадение профиля, manifest и database scope.
 Это отдельное решение о публикации содержимого сообщества, оно не включает
-публичный endpoint автоматически при запуске internal stdio MCP.
+публичный endpoint автоматически при запуске internal stdio MCP. При
+включённом флаге endpoint поднимается embedded в том же процессе бота под
+общим lifecycle приложения (bind/path/hosts — те же env-контракты
+`MCP_BIND`/`MCP_PATH`/`MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS`); отдельный
+бинарник `nedonews_mcp_http` остаётся поддерживаемым способом запуска того
+же сервера — не запускайте оба на одном адресе.
 
 ## Agent profiles and conversational memory
 

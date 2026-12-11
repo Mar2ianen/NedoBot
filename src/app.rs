@@ -182,6 +182,10 @@ async fn register_workers(
     );
     #[cfg(feature = "voice")]
     features::voice::pipeline::spawn_transcription_worker(workers, bot.clone(), state.clone());
+    #[cfg(feature = "public-mcp")]
+    if state.config.community.public_mcp.enabled {
+        spawn_embedded_mcp_http(workers, &state).await?;
+    }
     Ok((state, profile_refresh_queue))
 }
 
@@ -324,5 +328,44 @@ pub async fn run() -> anyhow::Result<()> {
 
     workers.supervise_until(dispatcher.dispatch()).await?;
 
+    Ok(())
+}
+
+/// Embedded public Streamable HTTP MCP under the worker supervisor's
+/// lifecycle: bind failures abort startup (fail-fast, like the
+/// decision-audit client construction), serve errors are fatal to the
+/// supervisor, and graceful shutdown drains via the shared signal.
+/// Enablement comes from the validated bot config; bind/path/hosts use
+/// the same env contracts as the standalone binary.
+#[cfg(feature = "public-mcp")]
+async fn spawn_embedded_mcp_http(
+    workers: &mut crate::features::jobs::worker::WorkerSupervisor,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    let database_url = std::env::var(crate::mcp::bootstrap::DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ASK_DATABASE_URL is not configured"))?;
+    let manifest_path = std::env::var(crate::mcp::bootstrap::MANIFEST_PATH_ENV)
+        .unwrap_or_else(|_| crate::mcp::rmcp_http::DEFAULT_MANIFEST_PATH.to_owned());
+    let scope = state
+        .config
+        .mcp_read_scope_for_chat(state.config.discussion_chat_id)?;
+    let bootstrap =
+        crate::mcp::bootstrap::RmcpStdioConfig::new(database_url, manifest_path, scope)?;
+    let (router, listener, local_addr, path) =
+        crate::mcp::rmcp_http::build_embedded_server(bootstrap).await?;
+    tracing::info!(bind = %local_addr, path = %path, "embedded public RMCP HTTP started");
+    workers.spawn(
+        crate::features::jobs::worker::WorkerId::PublicMcpHttp,
+        move |mut shutdown| async move {
+            let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            });
+            if let Err(error) = serve.await {
+                tracing::error!(%error, "embedded public RMCP HTTP server exited with error");
+            }
+        },
+    );
     Ok(())
 }

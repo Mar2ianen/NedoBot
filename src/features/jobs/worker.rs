@@ -41,6 +41,7 @@ pub enum WorkerId {
     PostHistory,
     ChatRetrievalEmbedding,
     VoiceTranscription,
+    PublicMcpHttp,
     Unknown,
 }
 
@@ -65,6 +66,7 @@ impl WorkerId {
             Self::PostHistory => "post_history",
             Self::ChatRetrievalEmbedding => "chat_retrieval_embedding",
             Self::VoiceTranscription => "voice_transcription",
+            Self::PublicMcpHttp => "public_mcp_http",
             Self::Unknown => "unknown",
         }
     }

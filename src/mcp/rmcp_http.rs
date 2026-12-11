@@ -29,7 +29,7 @@ use crate::config::load_mcp_instance_settings;
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 // RMCP заменяет несовместимый legacy-контракт, поэтому URL содержит версию API.
 const DEFAULT_PATH: &str = "/mcp/nedonews/v2";
-const DEFAULT_MANIFEST_PATH: &str = "config/mcp_db_manifest.toml";
+pub(crate) const DEFAULT_MANIFEST_PATH: &str = "config/mcp_db_manifest.toml";
 const DEFAULT_PROFILE_PATH: &str = "config/llm_profiles.toml.example";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 // Несколько последовательных yt-dlp загрузок должны помещаться в HTTP budget.
@@ -39,49 +39,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(
         + 30,
 );
 const DEFAULT_ALLOWED_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
-
-struct RmcpHttpConfig {
-    bootstrap: RmcpStdioConfig,
-    bind: SocketAddr,
-    path: String,
-    allowed_hosts: Vec<String>,
-    allowed_origins: Vec<String>,
-}
-
-impl RmcpHttpConfig {
-    fn from_env() -> anyhow::Result<Self> {
-        let database_url = required_env(DATABASE_URL_ENV)?;
-        let profile_path =
-            env::var("LLM_PROFILES_PATH").unwrap_or_else(|_| DEFAULT_PROFILE_PATH.to_owned());
-        if profile_path.trim().is_empty() {
-            bail!("LLM_PROFILES_PATH must not be empty");
-        }
-        let instance = load_mcp_instance_settings(&profile_path)?;
-        anyhow::ensure!(
-            instance.public_enabled,
-            "public MCP is disabled; set [public_mcp].enabled = true in the community profile to expose HTTP tools"
-        );
-        let manifest_path =
-            env::var(MANIFEST_PATH_ENV).unwrap_or_else(|_| DEFAULT_MANIFEST_PATH.to_owned());
-        let bind = env::var("MCP_BIND")
-            .unwrap_or_else(|_| DEFAULT_BIND.to_owned())
-            .parse()
-            .context("MCP_BIND must be a socket address")?;
-        let path =
-            parse_static_route(&env::var("MCP_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_owned()))?;
-        let allowed_hosts = parse_allowed_hosts(env::var("MCP_ALLOWED_HOSTS").ok().as_deref())?;
-        let allowed_origins =
-            parse_allowed_origins(env::var("MCP_ALLOWED_ORIGINS").ok().as_deref())?;
-
-        Ok(Self {
-            bootstrap: RmcpStdioConfig::new(database_url, manifest_path, instance.scope)?,
-            bind,
-            path,
-            allowed_hosts,
-            allowed_origins,
-        })
-    }
-}
 
 fn required_env(name: &str) -> anyhow::Result<String> {
     let value = env::var(name).with_context(|| format!("{name} is required"))?;
@@ -144,26 +101,68 @@ fn parse_allowed_origins(value: Option<&str>) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Runs the public RMCP Streamable HTTP server.
+/// Build the embedded Streamable HTTP server for the bot composition
+/// root: same env contracts (`MCP_BIND`, `MCP_PATH`, `MCP_ALLOWED_HOSTS`,
+/// `MCP_ALLOWED_ORIGINS`) and the same validated read-only bootstrap as
+/// the standalone binary, which keeps its own profile/public-enabled
+/// gate in `run_public_http`. The caller (composition root)
+/// decides enablement from the validated bot `Config` and owns the
+/// listener lifecycle through the worker supervisor's shutdown signal.
+pub async fn build_embedded_server(
+    bootstrap: RmcpStdioConfig,
+) -> anyhow::Result<(
+    axum::Router,
+    tokio::net::TcpListener,
+    std::net::SocketAddr,
+    String,
+)> {
+    let bind: SocketAddr = env::var("MCP_BIND")
+        .unwrap_or_else(|_| DEFAULT_BIND.to_owned())
+        .trim()
+        .parse()
+        .context("MCP_BIND must be a socket address")?;
+    let path =
+        parse_static_route(&env::var("MCP_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_owned()))?;
+    let allowed_hosts = parse_allowed_hosts(env::var("MCP_ALLOWED_HOSTS").ok().as_deref())?;
+    let allowed_origins = parse_allowed_origins(env::var("MCP_ALLOWED_ORIGINS").ok().as_deref())?;
+    let server = build_chat_mcp_server(bootstrap).await?;
+    let app = router(server, &path, allowed_hosts, allowed_origins);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let local_addr = listener.local_addr()?;
+    Ok((app, listener, local_addr, path))
+}
+
+/// Runs the public RMCP Streamable HTTP server as the standalone binary.
 ///
-/// The service factory clones a server whose API shares the validated read-only
-/// pool. RMCP still creates independent protocol handlers per HTTP session.
+/// The service factory clones a server whose API shares the validated
+/// read-only pool. RMCP still creates independent protocol handlers per
+/// HTTP session.
 pub async fn run_public_http() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let config = RmcpHttpConfig::from_env()?;
-    let server = build_chat_mcp_server(config.bootstrap).await?;
-    let app = router(
-        server,
-        &config.path,
-        config.allowed_hosts,
-        config.allowed_origins,
+    // Profile/public gate for the standalone binary: refuse to expose
+    // tools unless the profile explicitly enables public MCP. Bind,
+    // path, hosts and origins are parsed once inside
+    // `build_embedded_server`, shared with the embedded bot path.
+    let profile_path =
+        env::var("LLM_PROFILES_PATH").unwrap_or_else(|_| DEFAULT_PROFILE_PATH.to_owned());
+    if profile_path.trim().is_empty() {
+        bail!("LLM_PROFILES_PATH must not be empty");
+    }
+    let instance = load_mcp_instance_settings(&profile_path)?;
+    anyhow::ensure!(
+        instance.public_enabled,
+        "public MCP is disabled; set [public_mcp].enabled = true in the community profile to expose HTTP tools"
     );
+    let database_url = required_env(DATABASE_URL_ENV)?;
+    let manifest_path =
+        env::var(MANIFEST_PATH_ENV).unwrap_or_else(|_| DEFAULT_MANIFEST_PATH.to_owned());
+    let bootstrap = RmcpStdioConfig::new(database_url, manifest_path, instance.scope)?;
+    let (app, listener, local_addr, path) = build_embedded_server(bootstrap).await?;
 
-    info!(bind = %config.bind, path = %config.path, "NedoNews RMCP HTTP started");
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    info!(bind = %local_addr, path = %path, "NedoNews RMCP HTTP started");
     axum::serve(listener, app).await?;
     Ok(())
 }
