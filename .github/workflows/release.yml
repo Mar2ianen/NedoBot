@@ -59,6 +59,11 @@ jobs:
             git merge-base --is-ancestor HEAD origin/main
           fi
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          cache-on-failure: true
       - name: Build release (default features = full single binary)
         run: cargo build --locked --release
       - name: Guard production glibc compatibility (<= 2.39)
