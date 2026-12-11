@@ -197,9 +197,17 @@ managed chat явно отклоняется до старта MCP retrieval. О
    Не коммитьте generated manifest, если он содержит приватную схему или данные;
    сверяйте его с reviewed `mcp_public` контрактом.
 5. Запускайте bot и MCP с собственными `LLM_PROFILES_PATH` и database URL.
-   Internal stdio MCP получает `ASK_DATABASE_URL` и путь `MCP_MANIFEST` из
-   allowlist окружения приложения, а instance scope — из профиля родительского
-   бота, не из tool arguments. Для HTTP MCP задайте `ASK_DATABASE_URL`,
+   Internal MCP работает в одном из двух режимов: если в `[runtime]`
+   задан `ask_db_mcp_command`, бот запускает внутренний stdio-сервер
+   дочерним процессом и передаёт ему `ASK_DATABASE_URL` и путь
+   `MCP_MANIFEST` из allowlist окружения приложения; если команда не
+   задана, Ask использует те же canonical tools in-process через DI —
+   отдельный read-only пул строится из тех же `ASK_DATABASE_URL` и
+   `MCP_MANIFEST` в окружении бота, instance scope берётся из профиля
+   родительского бота, не из tool arguments, а semantic/youtube
+   конфигурация — из `Config` бота. Валидация требует одно из двух:
+   `ASK_DB_MCP_COMMAND` или пару `ASK_DATABASE_URL`+`MCP_MANIFEST` для
+   in-process режима. Для HTTP MCP задайте `ASK_DATABASE_URL`,
    `LLM_PROFILES_PATH`, `MCP_MANIFEST` и собственный статический `MCP_PATH`
    (например, `/mcp/community-a/v2`). Его read-only роль должна иметь доступ только
    к reviewed `mcp_public` views и нужным безопасным внутренним функциям; права

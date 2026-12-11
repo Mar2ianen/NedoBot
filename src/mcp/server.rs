@@ -38,6 +38,16 @@ impl ChatMcpServer {
         }
     }
 
+    /// Advertised tool definitions (names, descriptions, schemas) without
+    /// needing a server instance; used by in-process Ask catalog building.
+    pub fn advertised_tools() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
+    }
+
+    pub fn from_chat_tools(tools: super::tools::ChatTools) -> Self {
+        Self { tools }
+    }
+
     pub fn with_youtube_subtitles(self, config: Option<YoutubeSubtitlesConfig>) -> Self {
         Self {
             tools: self.tools.with_youtube_subtitles(config),
