@@ -1,0 +1,23 @@
+# nextest is an accelerator for pure/unit lanes only. It does NOT replace
+# scripts/run_cargo_test_checked.py (libtest inventory + execution manifest,
+# the anti-zero-tests guard used by CI) and cannot run doctests.
+#
+# Profiles:
+# - default: local runs, no retries (failures must be visible immediately)
+# - ci:      fail-fast with immediate output for the nightly property lane
+# - slow:    long property/adversarial suites get a generous per-test budget
+#            via --test-threads on the CLI, timeouts stay owned here
+
+[profile.default]
+retries = 0
+failure-output = "immediate"
+
+[profile.ci]
+retries = 0
+fail-fast = true
+failure-output = "immediate"
+
+[profile.slow]
+retries = 0
+failure-output = "immediate"
+slow-timeout = { period = "60s", terminate-after = 20 }

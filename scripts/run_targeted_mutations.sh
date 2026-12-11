@@ -12,7 +12,7 @@ export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 selected_mutations=" $* "
-available_mutations=" url-policy mcp-scope mcp-table-allowlist mcp-response-budget mcp-cell-truncation telegram-entity-offsets memory-classification worker-supervision media-download media-attachments media-timeout http-timeout chat-read-contracts emoji-unicode router-order "
+available_mutations=" url-policy mcp-scope mcp-table-allowlist mcp-response-budget mcp-cell-truncation telegram-entity-offsets memory-classification worker-supervision media-download media-attachments media-timeout http-timeout chat-read-contracts emoji-unicode router-order report-callback spam-review-callback risk-captcha-callback manual-moderation-parsing html-escape-truncate agent-runtime-scheduler "
 for requested in "$@"; do
     case "$available_mutations" in
         *" $requested "*) ;;
@@ -141,6 +141,33 @@ run_mutations emoji-unicode src/features/emoji_analysis.rs \
     180 \
     --no-default-features \
     --features emoji
+
+# Callback parsers are an auth-adjacent surface (moderator actions): the
+# generated grammar properties above are their mutation oracle. Each parser
+# is mutated in its own file/group so a timeout in one cannot mask another.
+run_mutations report-callback src/features/reports/mod.rs \
+    'parse_callback' \
+    120 \
+    --cargo-test-arg=generated_callback
+run_mutations spam-review-callback src/features/spam_review.rs \
+    'parse_callback' \
+    120 \
+    --cargo-test-arg=generated_callback
+run_mutations risk-captcha-callback src/features/risk_captcha.rs \
+    'parse_callback_data' \
+    120
+run_mutations manual-moderation-parsing src/features/manual_moderation/types.rs \
+    'parse_compound_duration|parse_targets|parse_command' \
+    120 \
+    --cargo-test-arg=manual_moderation::types::tests
+run_mutations html-escape-truncate src/telegram/html.rs \
+    'escape|truncate_text|is_safe_len' \
+    120 \
+    --cargo-test-arg=generated_
+run_mutations agent-runtime-scheduler crates/agent-runtime/src/scheduler.rs \
+    'schedule_batches' \
+    120 \
+    --package agent-runtime
 
 # cargo-mutants' generated replacement for the table lookup is unviable
 # because CatalogTable intentionally has no Default. Test the semantic bypass

@@ -1,0 +1,8 @@
+# Pinned toolchain for CI and local development (keep in sync with
+# .github/workflows/*.yml). Edition 2024 requires Rust >= 1.85; the pin is
+# the stable used to validate the locked dependency graph. The fuzz lane
+# installs its own dated nightly separately (cargo-fuzz requirement).
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -27,9 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
 
       - name: Validate default and feature-disabled builds
         run: sh scripts/test_feature_matrix.sh
@@ -45,18 +45,33 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
+          mkdir -p target/fuzz-inputs/callback_data target/fuzz-inputs/manual_command target/fuzz-inputs/url_parse
+          cp -a fuzz/seeds/callback_data/. target/fuzz-inputs/callback_data/
+          cp -a fuzz/seeds/manual_command/. target/fuzz-inputs/manual_command/
+          cp -a fuzz/seeds/url_parse/. target/fuzz-inputs/url_parse/
+          rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
           cargo install cargo-fuzz --version 0.13.2 --locked
-          cargo +nightly fuzz run stored_message -- -max_total_time=30 -max_len=65536 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run qr_image -- -max_total_time=30 -max_len=262144 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run url_parse -- -max_total_time=30 -max_len=16384 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run emoji_analysis -- -max_total_time=30 -max_len=1048576 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_jsonrpc -- -max_total_time=30 -max_len=131072 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_tool_args -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_db_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_chat_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_semantic_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_http -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run stored_message -- -max_total_time=30 -max_len=65536 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run qr_image -- -max_total_time=30 -max_len=262144 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run url_parse target/fuzz-inputs/url_parse -- -max_total_time=30 -max_len=16384 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run emoji_analysis -- -max_total_time=30 -max_len=1048576 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_jsonrpc -- -max_total_time=30 -max_len=131072 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_tool_args -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_db_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_chat_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_semantic_validation -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_http -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run callback_data target/fuzz-inputs/callback_data -- -max_total_time=30 -max_len=4096 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run manual_command target/fuzz-inputs/manual_command -- -max_total_time=30 -max_len=4096 -rss_limit_mb=2048 -timeout=10
+
+      - name: Upload fuzz reproducers on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-reproducers-${{ github.sha }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Install pinned mutation tool
         run: cargo install cargo-mutants --version 27.1.0 --locked
@@ -70,7 +85,7 @@ jobs:
 
       - name: Upload sanitized test and mutation execution manifests
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-summary-${{ github.sha }}
           path: |
@@ -102,8 +117,8 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
       - name: Prepare two disposable synthetic databases
         env:
           PGPASSWORD: tg_ai_bot_dev
@@ -154,12 +169,78 @@ jobs:
           python3 scripts/run_cargo_test_checked.py cargo test --test private_url_history two_synthetic_databases_extract_only_their_scoped_messages_and_qr_hashes --locked -- --ignored --exact
       - name: Upload stateful target execution manifest
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-postgres-${{ github.sha }}
           path: target/quality/postgres-executed-tests.tsv
           if-no-files-found: warn
           retention-days: 14
+
+  gamma-pilot:
+    # Second mutator (relational only) on ONE file/oracle, A/B against the
+    # cargo-mutants manual-moderation-parsing group. Separate runner:
+    # (separate CPU/time budget from stress-and-mutation); see
+    # scripts/run_gamma_mutations.sh.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - name: Install pinned Gamma
+        run: cargo install cargo-gamma --version '=0.9.0' --locked
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+      - name: Exercise manual-moderation parsing properties against Gamma mutations
+        run: sh scripts/run_gamma_mutations.sh
+
+  nextest-and-feature-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - name: Install pinned nextest and cargo-hack
+        run: |
+          cargo install cargo-nextest --version 0.9.152 --locked
+          cargo install cargo-hack --version 0.6.48 --locked
+      - name: Run generated property suites under nextest (accelerator lane)
+        env:
+          NEDOBOT_PROPTEST_SEED: "72623859790382856"
+        run: cargo nextest run --profile ci --locked --lib -E 'test(generated_)'
+      # No --locked: --no-dev-deps temporarily rewrites subcrate manifests,
+      # which cargo rejects under --locked (verified locally); manifests are
+      # restored by cargo-hack and the lockfile is not modified by check.
+      - name: Check each feature of the workspace subcrates
+        run: cargo hack check -p agent-runtime -p nedobot-qr -p provider-access --each-feature --no-dev-deps
+
+  miri-smoke:
+    # Manual-only targeted Miri smoke over pure scheduler logic. Production
+    # unsafe is zero (audit 2026-12-11); this lane exists to catch UB if a
+    # future unsafe primitive lands in scope, not as a nightly gate. Loom
+    # has no honest candidate (tokio/PostgreSQL concurrency is not loom-
+    # modelled) — see docs/TEST_QUALITY.md infra section.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install dated nightly with Miri
+        run: rustup toolchain install nightly-2026-09-17 --profile minimal --component miri,rust-src
+      - name: Miri smoke over agent-runtime scheduler tests
+        run: cargo +nightly-2026-09-17 miri test --locked -p agent-runtime --lib scheduler
+
 
   coverage:
     if: github.event_name == 'workflow_dispatch' && inputs.collect_coverage
@@ -184,11 +265,11 @@ jobs:
       RUST_MIN_STACK: 8388608
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
           components: llvm-tools-preview
 
@@ -237,7 +318,7 @@ jobs:
           git rev-parse HEAD > target/quality-coverage/head.txt
 
       - name: Upload coverage summary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-summary-${{ github.sha }}
           path: target/quality-coverage/
