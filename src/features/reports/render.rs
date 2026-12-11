@@ -626,7 +626,6 @@ fn truncate(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use proptest::{
         prelude::*,
         test_runner::{Config, RngSeed, TestRunner},
@@ -645,7 +644,7 @@ mod tests {
             target_text: Some("текст <не должен> ломать rich".to_owned()),
             target_media: "текст".to_owned(),
             target_reply_to_message_id: None,
-            target_created_at: Utc::now(),
+            target_created_at: chrono::DateTime::from_timestamp(1_735_689_600, 0).unwrap(),
             reporter_snapshot: json!({"first_name": "Reporter"}),
             target_snapshot: json!({"first_name": "Target"}),
             resolution: ReportResolution::Pending,
@@ -847,5 +846,18 @@ mod tests {
         rendered
             .validate_with(&teloxide::RichMessageContext::Send)
             .expect("report card with avatar must pass Bot API rich-message validation");
+    }
+    #[test]
+    fn report_card_matches_golden_fixtures() {
+        let card = card();
+        assert_eq!(
+            render_report_html_fallback(&card),
+            include_str!("fixtures/report.html.golden.txt")
+        );
+        let rich = serde_json::to_string_pretty(&render_report(&card)).unwrap();
+        assert_eq!(
+            format!("{rich}\n"),
+            include_str!("fixtures/report.rich.json.golden.txt")
+        );
     }
 }
