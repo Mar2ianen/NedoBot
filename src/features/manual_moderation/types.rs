@@ -470,10 +470,349 @@ mod tests {
         assert!(all.warn_all);
     }
 
+    /// Boundary pins from Gamma survivors (relational gt_to_ge/ge_to_gt
+    /// mutants survived the property suite at the exact-limit inputs).
+    #[test]
+    fn exact_limit_inputs_are_accepted_and_just_over_limit_rejected() {
+        // Batch limit: exactly MAX_TARGETS_PER_BATCH is accepted (> vs >=).
+        let twenty = (1..=MAX_TARGETS_PER_BATCH)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            parse_command(CommandKind::Unban, &twenty)
+                .unwrap()
+                .targets
+                .len(),
+            MAX_TARGETS_PER_BATCH
+        );
+        let twenty_one = format!("{twenty} 999999");
+        assert!(parse_command(CommandKind::Unban, &twenty_one).is_err());
+        // Same boundary in the Mute/Warn and Unwarn branches (separate
+        // checks in parse_command, each mutated independently).
+        assert_eq!(
+            parse_command(CommandKind::Mute, &format!("2h {twenty}"))
+                .unwrap()
+                .targets
+                .len(),
+            MAX_TARGETS_PER_BATCH
+        );
+        assert!(parse_command(CommandKind::Mute, &format!("2h {twenty_one}")).is_err());
+        assert_eq!(
+            parse_command(CommandKind::Unwarn, &format!("{twenty} #8"))
+                .unwrap()
+                .targets
+                .len(),
+            MAX_TARGETS_PER_BATCH
+        );
+        assert!(parse_command(CommandKind::Unwarn, &format!("{twenty_one} #8")).is_err());
+
+        // Duration upper bound is inclusive: exactly 365d passes.
+        let parsed = parse_command(CommandKind::Mute, "365d").unwrap();
+        assert_eq!(parsed.duration, Some(MAX_DURATION));
+
+        // warn id must be > 0: #0 rejects (id >= 0 mutant guard).
+        assert!(parse_command(CommandKind::Unwarn, "@alice #0").is_err());
+        assert!(parse_command(CommandKind::Unwarn, "@alice #-3").is_err());
+
+        // Modlog: a single numeric token is a target, not a limit
+        // (tokens.len() > 1 guard); two targets reject (> 1 guard).
+        let single = parse_command(CommandKind::Modlog, "5").unwrap();
+        assert_eq!(single.targets, ["5"]);
+        assert_eq!(single.limit, 20);
+        assert!(parse_command(CommandKind::Modlog, "@alice @bob").is_err());
+        let with_limit = parse_command(CommandKind::Modlog, "@alice 100").unwrap();
+        assert_eq!(with_limit.limit, 100);
+        assert!(parse_command(CommandKind::Modlog, "@alice 101").is_err());
+    }
+
+    /// Pins for BatchRequestSnapshot::resume_targets relational mutants
+    /// found surviving by Gamma (eq_to_ne on source, ne_to_eq on lists).
+    #[test]
+    fn resume_targets_rejects_inconsistent_snapshots() {
+        let mut ok = BatchRequestSnapshot {
+            kind: CommandKind::Ban,
+            target_user_ids: vec![42],
+            targets: vec![BatchTarget::numeric(42)],
+            duration_seconds: None,
+            reason: None,
+            warn_id: None,
+            warn_all: false,
+            limit: 20,
+        };
+        assert_eq!(ok.resume_targets().unwrap().len(), 1);
+
+        ok.target_user_ids = vec![42, 43];
+        assert!(ok.resume_targets().is_err(), "length mismatch must reject");
+
+        ok.target_user_ids = vec![43];
+        assert!(ok.resume_targets().is_err(), "id mismatch must reject");
+
+        // Username source without a recorded username fails closed.
+        ok.target_user_ids = vec![42];
+        ok.targets = vec![BatchTarget {
+            user_id: 42,
+            resolution_source: TargetResolutionSource::Username,
+            requested_username: None,
+        }];
+        assert!(ok.resume_targets().is_err());
+    }
+
+    #[test]
+    fn requested_username_only_for_username_sourced_targets() {
+        let by_name = BatchTarget::username(7, "@Alice".to_owned());
+        assert_eq!(by_name.requested_username(), Some("@Alice"));
+        // A recorded username on a non-username source must not leak out.
+        let numeric = BatchTarget {
+            user_id: 7,
+            resolution_source: TargetResolutionSource::UserId,
+            requested_username: Some("@Alice".to_owned()),
+        };
+        assert_eq!(numeric.requested_username(), None);
+    }
+
     #[test]
     fn third_active_warning_escalates_once_until_restriction_is_cleared() {
         assert!(!should_escalate_warning(2, false));
         assert!(should_escalate_warning(3, false));
         assert!(!should_escalate_warning(4, true));
+    }
+
+    fn property_seed() -> u64 {
+        std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08)
+    }
+
+    fn fixed_runner() -> proptest::test_runner::TestRunner {
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(property_seed()),
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })
+    }
+
+    /// Characterization pin: `+42` parses as numeric id 42 today
+    /// (i64::from_str semantics). Tightening is a separate fix decision.
+    #[test]
+    fn plus_prefixed_numeric_target_is_accepted_as_id() {
+        let parsed = parse_command(CommandKind::Unban, "+42").unwrap();
+        assert_eq!(parsed.targets, ["42"]);
+    }
+
+    #[test]
+    fn generated_compound_duration_matches_independent_sum_oracle() {
+        use proptest::prelude::*;
+
+        // (amount, unit-index) — oracle multiplies independently of production.
+        let strategy = proptest::collection::vec((1_u64..10_000, 0_usize..4), 1..=4);
+        let mut runner = fixed_runner();
+        runner
+            .run(&strategy, |components| {
+                let units = ['s', 'm', 'h', 'd'];
+                let multipliers = [1_u64, 60, 3_600, 86_400];
+                let (mut text, mut expected) = (String::new(), 0_u64);
+                for (amount, unit) in &components {
+                    text.push_str(&amount.to_string());
+                    text.push(units[*unit]);
+                    expected += amount * multipliers[*unit];
+                }
+                prop_assert_eq!(
+                    parse_compound_duration(&text),
+                    Some(Duration::from_secs(expected))
+                );
+                Ok(())
+            })
+            .expect("generated compound duration property");
+    }
+
+    #[test]
+    fn generated_zero_or_overflowing_duration_components_reject_without_panic() {
+        use proptest::prelude::*;
+
+        // Any duration whose first component amount is 0 must reject,
+        // whatever follows (checked at the first unit).
+        let zero_first = (
+            prop_oneof![Just("s"), Just("m"), Just("h"), Just("d")],
+            "[0-9smhd]{0,12}",
+        )
+            .prop_map(|(unit, rest)| format!("0{unit}{rest}"));
+        // Huge digit runs overflow the checked accumulator -> None.
+        let huge = (
+            "[0-9]{19,25}",
+            prop_oneof![Just("s"), Just("m"), Just("h"), Just("d")],
+        )
+            .prop_map(|(digits, unit)| format!("{digits}{unit}"));
+        // Valid shape, then garbage tail must reject rather than truncate.
+        let valid_then_garbage = (
+            "[1-9][0-9]{0,3}",
+            prop_oneof![Just("s"), Just("m"), Just("h"), Just("d")],
+            ".*",
+        )
+            .prop_map(|(amount, unit, rest)| format!("{amount}{unit}{rest}"));
+        let strategy = prop_oneof![zero_first, huge, valid_then_garbage];
+        let mut runner = fixed_runner();
+        let rejected = std::cell::Cell::new(0_usize);
+        runner
+            .run(&strategy, |text| {
+                match parse_compound_duration(&text) {
+                    Some(duration) => prop_assert!(duration > Duration::ZERO),
+                    None => rejected.set(rejected.get() + 1),
+                }
+                Ok(())
+            })
+            .expect("generated duration rejection property");
+        assert!(
+            rejected.get() > 100,
+            "rejection branches hit only {}/256",
+            rejected.get()
+        );
+        // Sum-overflow pins: checked_add on the total must not wrap.
+        for value in [
+            "0s",
+            "0d1h",
+            "999999999999999999999d",
+            "18446744073709551615d",
+            "18446744073709551615s1s",
+            "9223372036854775807d9223372036854775807d",
+        ] {
+            assert_eq!(parse_compound_duration(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn leading_zero_numeric_target_canonicalizes() {
+        // Mutation guard: preserving the raw token "0042" must fail here.
+        let parsed = parse_command(CommandKind::Unban, "0042").unwrap();
+        assert_eq!(parsed.targets, ["42"]);
+    }
+
+    #[test]
+    fn generated_targets_normalize_to_oracle() {
+        use proptest::prelude::*;
+
+        // Valid targets only: canonical numeric ids and @usernames.
+        let numeric = (1_i64..=i64::MAX).prop_map(|id| id.to_string());
+        let username = ("[A-Za-z0-9_]{1,32}").prop_map(|name| format!("@{name}"));
+        let strategy = proptest::collection::vec(
+            proptest::prop_oneof![numeric, username],
+            0..=MAX_TARGETS_PER_BATCH,
+        );
+        let mut runner = fixed_runner();
+        runner
+            .run(&strategy, |tokens| {
+                // Independent oracle: numeric -> canonical decimal,
+                // username -> lowercased @name.
+                let expected: Vec<String> = tokens
+                    .iter()
+                    .map(|token| match token.parse::<i64>() {
+                        Ok(id) => id.to_string(),
+                        Err(_) => token.to_ascii_lowercase(),
+                    })
+                    .collect();
+                let joined = tokens.join(" ");
+                let parsed = parse_command(CommandKind::Unban, &joined)
+                    .expect("generated valid targets must parse");
+                prop_assert_eq!(parsed.targets, expected);
+                Ok(())
+            })
+            .expect("generated targets property");
+    }
+
+    #[test]
+    fn generated_command_soups_keep_structural_invariants() {
+        use proptest::prelude::*;
+
+        let pool = prop_oneof![
+            Just("2h"),
+            Just("60s"),
+            Just("0s"),
+            Just("@Alice"),
+            Just("@bad!"),
+            Just("42"),
+            Just("-1"),
+            Just("0"),
+            Just("+42"),
+            Just("all"),
+            Just("#8"),
+            Just("#0"),
+            Just("--"),
+            Just("reason"),
+        ];
+        let strategy = (
+            (0_usize..9).prop_map(|index| match index {
+                0 => CommandKind::Mute,
+                1 => CommandKind::Ban,
+                2 => CommandKind::Warn,
+                3 => CommandKind::Unmute,
+                4 => CommandKind::Unban,
+                5 => CommandKind::Unwarn,
+                6 => CommandKind::Warns,
+                7 => CommandKind::Modlog,
+                _ => CommandKind::Undo,
+            }),
+            proptest::collection::vec(pool, 0..=8),
+        );
+        let mut runner = fixed_runner();
+        runner
+            .run(&strategy, |(kind, tokens)| {
+                let joined = tokens.join(" ");
+                if let Ok(parsed) = parse_command(kind, &joined) {
+                    prop_assert!(parsed.targets.len() <= MAX_TARGETS_PER_BATCH);
+                    if kind == CommandKind::Modlog {
+                        prop_assert!(parsed.targets.len() <= 1);
+                        prop_assert!((1..=100).contains(&parsed.limit));
+                    }
+                    if kind == CommandKind::Undo {
+                        prop_assert!(parsed.targets.is_empty());
+                    }
+                    if parsed.warn_all {
+                        prop_assert!(parsed.warn_id.is_none());
+                    }
+                    for target in &parsed.targets {
+                        let valid = target.strip_prefix('@').is_some_and(|name| {
+                            !name.is_empty()
+                                && name.len() <= 32
+                                && name
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                && name.chars().all(|ch| !ch.is_ascii_uppercase())
+                        }) || target
+                            .parse::<i64>()
+                            .is_ok_and(|id| id > 0 && id.to_string() == *target);
+                        prop_assert!(valid, "unnormalized target {target:?}");
+                    }
+                }
+                Ok(())
+            })
+            .expect("generated command soup property");
+    }
+
+    #[test]
+    fn undo_rejects_any_argument_token() {
+        // Mutation guard for the Undo guard: dropping it must fail here.
+        assert!(parse_command(CommandKind::Undo, "42").is_err());
+        assert!(parse_command(CommandKind::Undo, "@alice").is_err());
+        assert!(parse_command(CommandKind::Undo, "").is_ok());
+    }
+
+    #[test]
+    fn reason_split_is_metamorphic_on_surrounding_whitespace() {
+        let base = parse_command(CommandKind::Mute, "@alice 42 -- спам").unwrap();
+        let padded = parse_command(CommandKind::Mute, "  @alice   42   --   спам  ").unwrap();
+        assert_eq!(base.targets, padded.targets);
+        assert_eq!(base.reason, padded.reason);
+        assert!(parse_command(CommandKind::Mute, "@alice -- one -- two").is_err());
+        assert_eq!(
+            parse_command(CommandKind::Mute, "@alice --")
+                .unwrap()
+                .reason,
+            None
+        );
     }
 }
