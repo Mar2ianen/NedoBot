@@ -108,6 +108,16 @@ jobs:
           cargo +nightly fuzz run mcp_semantic_validation -- -runs=1000 -seed=726238602 -max_len=65537 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run mcp_http -- -runs=1000 -seed=726238600 -max_len=65537 -rss_limit_mb=2048 -timeout=10
 
+      - name: Run fixed-seed command and callback fuzz smoke
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          mkdir -p target/fuzz-inputs/callback_data target/fuzz-inputs/manual_command
+          cp -a fuzz/seeds/callback_data/. target/fuzz-inputs/callback_data/
+          cp -a fuzz/seeds/manual_command/. target/fuzz-inputs/manual_command/
+          cargo +nightly fuzz run callback_data target/fuzz-inputs/callback_data -- -runs=1000 -seed=726238603 -max_len=4096 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly fuzz run manual_command target/fuzz-inputs/manual_command -- -runs=1000 -seed=726238604 -max_len=4096 -rss_limit_mb=2048 -timeout=10
+
   features:
     runs-on: ubuntu-latest
     services:
