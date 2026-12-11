@@ -35,5 +35,15 @@ fuzz_target!(|input: &[u8]| {
         serde_json::to_value(&restored).unwrap()
     );
     let _ = message_text(&restored);
-    let _ = message_url_targets(&restored);
+    // Oracle on extracted targets: deterministic, bounded, and every Url
+    // target parses as a URL (values are never followed or logged).
+    let targets = message_url_targets(&restored);
+    assert!(targets.len() <= teloxide_url::MAX_ITEMS);
+    assert_eq!(targets, message_url_targets(&restored));
+    for target in &targets {
+        assert!(!target.value.is_empty());
+        if target.kind == teloxide_url::Kind::Url {
+            assert!(teloxide_url::parse_url(&target.value).is_some());
+        }
+    }
 });

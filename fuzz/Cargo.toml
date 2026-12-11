@@ -16,7 +16,7 @@ reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.9.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 teloxide = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "221227ad1544ecc9acfe063b92e8fdb808f7cef8", default-features = false, features = ["rich-text"] }
-tg_ai_bot_teloxide = { path = "..", default-features = false, features = ["emoji", "mcp-http-fuzz"] }
+tg_ai_bot_teloxide = { path = "..", default-features = false, features = ["emoji", "mcp-http-fuzz", "moderation", "manual-moderation"] }
 nedobot-qr = { path = "../crates/nedobot-qr" }
 teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "ebbbe5d", default-features = false }
 
@@ -87,6 +87,20 @@ bench = false
 [[bin]]
 name = "mcp_http"
 path = "fuzz_targets/mcp_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "callback_data"
+path = "fuzz_targets/callback_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manual_command"
+path = "fuzz_targets/manual_command.rs"
 test = false
 doc = false
 bench = false
