@@ -722,6 +722,32 @@ async fn get_chat_member_count(
     }
 }
 
+use crate::features::jobs::policy::WorkerPollPolicy;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+) {
+    supervisor.spawn(WorkerId::FirstComment, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::FirstComment, WorkerPollPolicy::new(2, 2)),
+            shutdown,
+            || async {
+                match process_next_post_comment_job(&bot, &state).await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod delivery_tests {
     use super::*;

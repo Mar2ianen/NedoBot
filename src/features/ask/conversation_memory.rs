@@ -348,6 +348,31 @@ fn truncate_text(value: &str, max_chars: usize) -> String {
     shortened
 }
 
+use crate::features::jobs::worker::{WorkerId, WorkerSupervisor, run_interval_worker};
+
+pub fn spawn_memory_expiry_worker(supervisor: &mut WorkerSupervisor, pool: sqlx::PgPool) {
+    supervisor.spawn(WorkerId::AskMemoryExpiry, move |shutdown| async move {
+        run_interval_worker(
+            WorkerId::AskMemoryExpiry,
+            shutdown,
+            std::time::Duration::from_secs(60 * 60),
+            false,
+            false,
+            || async {
+                match purge_expired(&pool).await {
+                    Ok(deleted) if deleted > 0 => {
+                        tracing::info!(deleted, "purged expired /ask conversation memory turns");
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some("database_operation_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

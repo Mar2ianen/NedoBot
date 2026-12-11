@@ -224,6 +224,54 @@ async fn replace_postgres_snapshot(
     Ok(())
 }
 
+use crate::features::jobs::worker::{WorkerId, WorkerSupervisor, run_fixed_delay_worker};
+
+pub fn reputation_chat_ids(config: &crate::config::Config) -> Vec<i64> {
+    config
+        .community
+        .chats
+        .values()
+        .map(|chat| chat.id)
+        .collect()
+}
+
+pub fn spawn_sync_worker(
+    supervisor: &mut WorkerSupervisor,
+    store: Option<std::sync::Arc<SpamReputationStore>>,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let chat_ids = reputation_chat_ids(&config);
+    let instance_id = config.community.instance.id.clone();
+    supervisor.spawn(WorkerId::SpamReputationSync, move |shutdown| async move {
+        run_fixed_delay_worker(
+            WorkerId::SpamReputationSync,
+            shutdown,
+            std::time::Duration::from_secs(30),
+            || async {
+                match store
+                    .synchronize_instance(&pool, &instance_id, &chat_ids)
+                    .await
+                {
+                    Ok(summary) => {
+                        tracing::debug!(
+                            spammer_count = summary.spammer_count,
+                            source_decision_count = summary.source_decision_count,
+                            "shared spam reputation synchronized"
+                        );
+                        None
+                    }
+                    Err(_) => Some("synchronization_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
