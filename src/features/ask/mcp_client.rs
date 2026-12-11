@@ -109,11 +109,11 @@ impl McpClient {
 
     async fn start_for_scope_inner(config: &Config, scope_chat_id: i64) -> anyhow::Result<Self> {
         let scope = config.mcp_read_scope_for_chat(scope_chat_id)?;
-        let command = config
-            .ask_db_mcp_command
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("ASK_DB_MCP_COMMAND is not configured"))?;
         let timeout_duration = Duration::from_secs(config.ask_db_mcp_timeout_sec);
+        if config.ask_db_mcp_command.is_none() {
+            return Self::start_in_process(config, scope, timeout_duration).await;
+        }
+        let command = config.ask_db_mcp_command.as_deref().expect("checked above");
         let mut command = Command::new(command);
         command
             .args(&config.ask_db_mcp_args)
@@ -192,6 +192,47 @@ impl McpClient {
                     .saturating_add(5),
             ),
         })
+    }
+
+    /// In-process start: build canonical tools directly from the same
+    /// env contracts the stdio child used (`ASK_DATABASE_URL`,
+    /// `MCP_MANIFEST`), with semantic/youtube configuration taken from
+    /// `Config` (the values the child received via injected env).
+    /// Telegram media stays disabled: `chat.get_media` is not in the Ask
+    /// allowlist, and no bot token is read from the parent environment.
+    async fn start_in_process(
+        config: &Config,
+        scope: crate::features::chat_read_api::types::ChatReadScope,
+        timeout_duration: Duration,
+    ) -> anyhow::Result<Self> {
+        let database_url = std::env::var(crate::mcp::bootstrap::DATABASE_URL_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ASK_DATABASE_URL is not configured"))?;
+        let manifest_path = std::env::var(crate::mcp::bootstrap::MANIFEST_PATH_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MCP_MANIFEST is not configured"))?;
+        let chat_tools = timeout(
+            timeout_duration,
+            crate::mcp::bootstrap::build_chat_tools(
+                &database_url,
+                &manifest_path,
+                scope,
+                semantic_config(config),
+                youtube_config(config)?,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            AskFailureTag::wrap(
+                AskFailureKind::Timeout,
+                anyhow::anyhow!("chat DB MCP initialization timed out"),
+            )
+        })??;
+        let advertised = crate::mcp::server::ChatMcpServer::advertised_tools();
+        Self::in_process(advertised, Arc::new(chat_tools), config)
     }
 
     /// Build an in-process client from the advertised RMCP tool list of
@@ -316,6 +357,65 @@ impl McpClient {
     }
 }
 
+/// Resolve and canonicalize the yt-dlp executable exactly as the stdio
+/// child path did: absolute paths pass through, bare names are searched
+/// on PATH, and the result must exist as a file.
+fn resolve_youtube_command(config: &Config) -> anyhow::Result<std::path::PathBuf> {
+    let executable = config
+        .youtube_subtitles_command
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("YouTube subtitles command is not configured"))?;
+    let path = if std::path::Path::new(executable).is_absolute() {
+        std::path::PathBuf::from(executable)
+    } else {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|directory| directory.join(executable))
+            .find(|path| path.is_file())
+            .ok_or_else(|| anyhow::anyhow!("YouTube subtitles command was not found on PATH"))?
+    };
+    Ok(path.canonicalize()?)
+}
+
+/// Semantic-search configuration for the in-process path, built from
+/// `Config` exactly as the stdio child received it via injected env.
+fn semantic_config(
+    config: &Config,
+) -> Option<crate::features::chat_read_api::types::SemanticSearchConfig> {
+    config.chat_retrieval_embeddings_enabled.then(|| {
+        crate::features::chat_read_api::types::SemanticSearchConfig {
+            embedding_url: config.chat_retrieval_embedding_url.clone(),
+            embedding_model: config.chat_retrieval_embedding_model.clone(),
+            timeout_sec: config.chat_retrieval_embedding_timeout_sec,
+            query_prefix: config.chat_retrieval_embedding_query_prefix.clone(),
+        }
+    })
+}
+
+/// YouTube subtitles configuration for the in-process path, mirroring
+/// the values `configure_youtube_child` injected into the child env.
+fn youtube_config(
+    config: &Config,
+) -> anyhow::Result<Option<crate::mcp::tools::youtube_subtitles::YoutubeSubtitlesConfig>> {
+    if !config.youtube_subtitles_enabled {
+        return Ok(None);
+    }
+    let languages = config.youtube_subtitles_languages.join(",");
+    crate::mcp::tools::youtube_subtitles::validate_languages(&languages)?;
+    Ok(Some(
+        crate::mcp::tools::youtube_subtitles::YoutubeSubtitlesConfig {
+            command: resolve_youtube_command(config)?
+                .to_string_lossy()
+                .into_owned(),
+            languages,
+            timeout: Duration::from_secs(config.youtube_subtitles_timeout_sec),
+            max_chars: config.youtube_subtitles_max_chars,
+            max_videos: config.youtube_subtitles_max_videos,
+        },
+    ))
+}
+
 fn configure_youtube_child(command: &mut Command, config: &Config) -> anyhow::Result<()> {
     use crate::mcp::tools::youtube_subtitles as yt;
     // Runtime feature gate авторитетнее случайно унаследованных MCP env.
@@ -336,21 +436,7 @@ fn configure_youtube_child(command: &mut Command, config: &Config) -> anyhow::Re
     if !config.youtube_subtitles_enabled {
         return Ok(());
     }
-    let executable = config
-        .youtube_subtitles_command
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("YouTube subtitles command is not configured"))?;
-    let path = if std::path::Path::new(executable).is_absolute() {
-        std::path::PathBuf::from(executable)
-    } else {
-        std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .map(|directory| directory.join(executable))
-            .find(|path| path.is_file())
-            .ok_or_else(|| anyhow::anyhow!("YouTube subtitles command was not found on PATH"))?
-    };
-    let path = path.canonicalize()?;
+    let path = resolve_youtube_command(config)?;
     command
         .env(yt::COMMAND_ENV, path)
         .env(
@@ -731,6 +817,52 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(invalid.contains("invalid arguments"), "{invalid}");
+    }
+
+    #[test]
+    fn semantic_config_mirrors_stdio_child_injection() {
+        let mut config = crate::config::test_config();
+        config.chat_retrieval_embeddings_enabled = false;
+        assert!(semantic_config(&config).is_none());
+
+        config.chat_retrieval_embeddings_enabled = true;
+        config.chat_retrieval_embedding_url = "http://localhost:9/embed".to_string();
+        config.chat_retrieval_embedding_model = "test-model".to_string();
+        config.chat_retrieval_embedding_timeout_sec = 7;
+        config.chat_retrieval_embedding_query_prefix = "query: ".to_string();
+        let semantic = semantic_config(&config).expect("enabled semantic config");
+        assert_eq!(semantic.embedding_url, "http://localhost:9/embed");
+        assert_eq!(semantic.embedding_model, "test-model");
+        assert_eq!(semantic.timeout_sec, 7);
+        assert_eq!(semantic.query_prefix, "query: ");
+    }
+
+    #[test]
+    fn youtube_config_mirrors_stdio_child_injection() {
+        let mut config = crate::config::test_config();
+        config.youtube_subtitles_enabled = false;
+        assert!(youtube_config(&config).unwrap().is_none());
+
+        config.youtube_subtitles_enabled = true;
+        // The test binary itself is an existing absolute executable path.
+        config.youtube_subtitles_command = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        config.youtube_subtitles_languages = vec!["ru".to_string(), "en".to_string()];
+        config.youtube_subtitles_timeout_sec = 42;
+        config.youtube_subtitles_max_chars = 1234;
+        config.youtube_subtitles_max_videos = 3;
+        let resolved = youtube_config(&config)
+            .unwrap()
+            .expect("enabled youtube config");
+        assert!(std::path::Path::new(&resolved.command).is_absolute());
+        assert_eq!(resolved.languages, "ru,en");
+        assert_eq!(resolved.timeout, Duration::from_secs(42));
+        assert_eq!(resolved.max_chars, 1234);
+        assert_eq!(resolved.max_videos, 3);
     }
 
     #[test]

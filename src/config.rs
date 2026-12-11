@@ -912,7 +912,18 @@ impl Config {
                 errors.push("ASK_MAX_CONCURRENCY must be greater than 0".to_string());
             }
             if self.ask_db_mcp_command.is_none() {
-                errors.push("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND".to_string());
+                // In-process MCP is the alternative to the stdio child:
+                // it reads the same ASK_DATABASE_URL/MCP_MANIFEST env
+                // contracts directly in this process.
+                let in_process_env_ready = ["ASK_DATABASE_URL", "MCP_MANIFEST"]
+                    .iter()
+                    .all(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()));
+                if !in_process_env_ready {
+                    errors.push(
+                        "ASK_ENABLED=true requires ASK_DB_MCP_COMMAND or in-process ASK_DATABASE_URL+MCP_MANIFEST"
+                            .to_string(),
+                    );
+                }
             }
             if self.ask_db_mcp_timeout_sec == 0 {
                 errors.push("ASK_DB_MCP_TIMEOUT_SEC must be greater than 0".to_string());
@@ -2824,6 +2835,11 @@ models = ["primary", "fallback"]
     #[test]
     #[cfg(feature = "ask")]
     fn enabled_ask_requires_owner_model_and_mcp_command() {
+        // The in-process alternative reads these names from the process
+        // environment; isolate the test from deployment-like envs.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _ask_db_url = EnvVarGuard::unset("ASK_DATABASE_URL");
+        let _mcp_manifest = EnvVarGuard::unset("MCP_MANIFEST");
         let mut config = config();
         config.ask_enabled = true;
         config.ask_db_mcp_command = None;
@@ -2832,7 +2848,7 @@ models = ["primary", "fallback"]
 
         assert!(err.contains("ASK_ENABLED=true requires OWNER_TELEGRAM_ID"));
         assert!(err.contains("LLM_PROFILES_PATH must configure authoritative LLM routes"));
-        assert!(err.contains("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND"));
+        assert!(err.contains("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND or in-process"));
     }
 
     #[test]

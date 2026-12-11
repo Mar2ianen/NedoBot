@@ -22,7 +22,9 @@ use crate::{
         },
     },
     mcp::server::ChatMcpServer,
-    mcp::tools::{media::TelegramMediaConfig, youtube_subtitles::YoutubeSubtitlesConfig},
+    mcp::tools::{
+        ChatTools, media::TelegramMediaConfig, youtube_subtitles::YoutubeSubtitlesConfig,
+    },
 };
 
 pub const DATABASE_URL_ENV: &str = "ASK_DATABASE_URL";
@@ -179,16 +181,40 @@ pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
         .context("MCP database connection failed")
 }
 
+/// Builds canonical chat tools over a read-only pool and validates the
+/// reviewed catalog/scope before exposing any tool. Shared by the stdio
+/// and HTTP transports and by in-process Ask calls; the database URL is
+/// the only credential material and always goes through
+/// `build_readonly_pool`.
+pub async fn build_chat_tools(
+    database_url: &str,
+    manifest_path: &str,
+    scope: ChatReadScope,
+    semantic_search: Option<SemanticSearchConfig>,
+    youtube_subtitles: Option<YoutubeSubtitlesConfig>,
+    telegram_media: Option<TelegramMediaConfig>,
+) -> anyhow::Result<ChatTools> {
+    let catalog = PublicCatalog::load(manifest_path, &scope)?;
+    let pool = build_readonly_pool(database_url).await?;
+    let api = ChatReadApi::new_with_semantic_search(pool, scope, catalog, semantic_search)?;
+    api.validate().await?;
+    Ok(ChatTools::new(Arc::new(api))
+        .with_youtube_subtitles(youtube_subtitles)
+        .with_telegram_media(telegram_media))
+}
+
 /// Loads and validates the reviewed catalog before exposing any MCP tool.
 pub async fn build_chat_mcp_server(config: RmcpStdioConfig) -> anyhow::Result<ChatMcpServer> {
-    let catalog = PublicCatalog::load(&config.manifest_path, &config.scope)?;
-    let pool = build_readonly_pool(&config.database_url).await?;
-    let api =
-        ChatReadApi::new_with_semantic_search(pool, config.scope, catalog, config.semantic_search)?;
-    api.validate().await?;
-    Ok(ChatMcpServer::new(Arc::new(api))
-        .with_youtube_subtitles(config.youtube_subtitles)
-        .with_telegram_media(config.telegram_media))
+    let tools = build_chat_tools(
+        &config.database_url,
+        &config.manifest_path,
+        config.scope,
+        config.semantic_search,
+        config.youtube_subtitles,
+        config.telegram_media,
+    )
+    .await?;
+    Ok(ChatMcpServer::from_chat_tools(tools))
 }
 
 #[cfg(test)]
