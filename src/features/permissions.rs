@@ -1,0 +1,382 @@
+//! Centralized, transport-neutral authorization decisions.
+//!
+//! Authentication (who the subject is) is supplied by the transport today
+//! (Telegram `from` fields) and by the future teloxide-auth in general;
+//! this module owns only authorization (what a subject may do), never
+//! identity proofing, and never widens existing rights.
+//!
+//! First migration slice: moderation callback decisions and `/notspam`.
+//! The rules below reproduce the pre-existing matrices exactly, including
+//! their deliberate asymmetries:
+//! - configured reviewer/owner short-circuits the live chat-admin lookup
+//!   (the adapter must not call Telegram when the first phase allows);
+//! - report callbacks never accept reviewers, only owner or a live
+//!   administrator of the discussion chat;
+//! - spam-review live scope is the chat containing the review card, while
+//!   report live scope is always the discussion chat (`Scope` keeps the
+//!   two distinct so they cannot be confused);
+//! - a failed live lookup is "evidence unavailable", mapped by each
+//!   adapter to its historical user-visible text.
+//!
+//! Decision is fail-closed: `LiveAdminStatus::NotFetched` (adapter has not
+//! fetched, or could not fetch, live evidence yet) denies with
+//! `evidence_unavailable = true` unless a configured identity already
+//! allowed the action in the first phase.
+
+/// Who is asking. Supplied by the transport/authentication layer; this
+/// module does not verify it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthenticatedSubject {
+    /// A Telegram user (`from`), human or bot account.
+    TelegramUser { user_id: i64, is_bot: bool },
+    /// Anonymous group-as-channel sender (`sender_chat`, no `from`).
+    TelegramAnonymousChat { chat_id: i64 },
+    /// The bot itself acting as a service principal (workers, workers'
+    /// automated moderation). Distinct from a bot *account* in `from`.
+    BotSelf { user_id: i64 },
+    /// No authenticated subject could be established.
+    Missing,
+}
+
+impl AuthenticatedSubject {
+    /// Telegram user id for user-like subjects, including the bot itself
+    /// when it appears as `from` (current `/notspam` behavior: a bot
+    /// actor reaches the same reviewer/owner/live-admin checks).
+    pub fn telegram_user_id(self) -> Option<i64> {
+        match self {
+            Self::TelegramUser { user_id, .. } | Self::BotSelf { user_id } => Some(user_id),
+            Self::TelegramAnonymousChat { .. } | Self::Missing => None,
+        }
+    }
+}
+
+/// What is being attempted. Variants are added per migrated surface; the
+/// match in [`decide`] is exhaustive so new actions fail closed at
+/// compile time until their rule exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Pressing a spam-review decision button.
+    DecideSpamReview,
+    /// Accepting or rejecting a user report via callback.
+    DecideReport,
+    /// Recording a not-spam label via `/notspam`.
+    RecordNotSpam,
+}
+
+/// The object the action applies to. Identifiers only; loading the object
+/// stays with the owning service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    SpamReviewRequest { id: i64 },
+    Report { id: i64 },
+    NotSpamTarget { chat_id: i64, user_id: i64 },
+}
+
+/// Where the decision applies. The distinction between the chat holding a
+/// review card and the configured discussion chat matters: live admin
+/// evidence is fetched for exactly this scope by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Live evidence scope is this chat (e.g. the review card's chat).
+    Chat { chat_id: i64 },
+    /// Live evidence scope is the instance discussion (primary) chat.
+    DiscussionChat { chat_id: i64 },
+    /// No chat could be established (e.g. inaccessible callback message):
+    /// only configured identities can allow.
+    Unknown,
+}
+
+/// Result of a live Telegram membership lookup, as fetched by the adapter.
+/// `NotFetched` is the fail-closed default before any lookup happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveAdminStatus {
+    Admin,
+    NotAdmin,
+    /// Lookup was attempted but evidence is unavailable (API error).
+    Unavailable,
+    /// Lookup has not been performed (yet).
+    NotFetched,
+}
+
+/// Facts the policy is allowed to consult. Adapters gather live facts
+/// lazily so the number/order of Telegram API calls is unchanged:
+/// evaluate with `NotFetched`, and only fetch live evidence when the
+/// first decision is a deny with `evidence_unavailable`.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyFacts<'a> {
+    /// First configured owner (`[telegram].owners[0]` semantics in
+    /// `Config`); `None` when no owner is configured.
+    pub owner_id: Option<i64>,
+    /// Configured moderation reviewers. Ignored by actions whose
+    /// historical rule never accepted reviewers (report decisions).
+    pub reviewer_ids: &'a [i64],
+    pub live_admin: LiveAdminStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    /// Action requires a configured reviewer/owner or a live chat admin.
+    NotReviewerOrChatAdmin,
+    /// Action requires the owner or a live discussion-chat admin.
+    NotChatAdmin,
+    /// Anonymous or missing subject can never act.
+    AnonymousOrMissingActor,
+    /// Non-positive user id is not a real Telegram principal.
+    InvalidActorId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow,
+    Deny {
+        reason: DenyReason,
+        /// True when live evidence was unavailable/not fetched, as
+        /// opposed to verified absence of rights. Adapters map this to
+        /// their historical "could not verify rights" reply.
+        evidence_unavailable: bool,
+    },
+}
+
+impl PolicyDecision {
+    pub fn is_allow(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    pub fn evidence_unavailable(self) -> bool {
+        matches!(
+            self,
+            Self::Deny {
+                evidence_unavailable: true,
+                ..
+            }
+        )
+    }
+}
+
+fn deny(reason: DenyReason, live: LiveAdminStatus) -> PolicyDecision {
+    PolicyDecision::Deny {
+        reason,
+        evidence_unavailable: matches!(
+            live,
+            LiveAdminStatus::Unavailable | LiveAdminStatus::NotFetched
+        ),
+    }
+}
+
+/// Decide one action. `resource`/`scope` do not alter today's rules for
+/// the migrated actions (scope selects where the adapter fetches live
+/// evidence); they are part of the contract so future per-resource rules
+/// cannot leak across surfaces, and tests pin the current uniformity.
+pub fn decide(
+    subject: AuthenticatedSubject,
+    action: Action,
+    _resource: &Resource,
+    _scope: &Scope,
+    facts: &PolicyFacts<'_>,
+) -> PolicyDecision {
+    let user_id = match subject {
+        AuthenticatedSubject::TelegramUser { user_id, .. }
+        | AuthenticatedSubject::BotSelf { user_id } => user_id,
+        AuthenticatedSubject::TelegramAnonymousChat { .. } | AuthenticatedSubject::Missing => {
+            return PolicyDecision::Deny {
+                reason: DenyReason::AnonymousOrMissingActor,
+                evidence_unavailable: false,
+            };
+        }
+    };
+    if user_id <= 0 {
+        return PolicyDecision::Deny {
+            reason: DenyReason::InvalidActorId,
+            evidence_unavailable: false,
+        };
+    }
+    let is_owner = facts.owner_id == Some(user_id);
+    match action {
+        Action::DecideSpamReview | Action::RecordNotSpam => {
+            if is_owner || facts.reviewer_ids.contains(&user_id) {
+                return PolicyDecision::Allow;
+            }
+            match facts.live_admin {
+                LiveAdminStatus::Admin => PolicyDecision::Allow,
+                _ => deny(DenyReason::NotReviewerOrChatAdmin, facts.live_admin),
+            }
+        }
+        Action::DecideReport => {
+            if is_owner {
+                return PolicyDecision::Allow;
+            }
+            match facts.live_admin {
+                LiveAdminStatus::Admin => PolicyDecision::Allow,
+                _ => deny(DenyReason::NotChatAdmin, facts.live_admin),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: i64 = 100;
+    const REVIEWER: i64 = 200;
+    const ADMIN: i64 = 300;
+    const MEMBER: i64 = 400;
+
+    fn facts(live: LiveAdminStatus) -> PolicyFacts<'static> {
+        PolicyFacts {
+            owner_id: Some(OWNER),
+            reviewer_ids: &[REVIEWER],
+            live_admin: live,
+        }
+    }
+
+    fn user(id: i64) -> AuthenticatedSubject {
+        AuthenticatedSubject::TelegramUser {
+            user_id: id,
+            is_bot: false,
+        }
+    }
+
+    fn decide_report(subject: AuthenticatedSubject, live: LiveAdminStatus) -> PolicyDecision {
+        decide(
+            subject,
+            Action::DecideReport,
+            &Resource::Report { id: 1 },
+            &Scope::DiscussionChat { chat_id: -100 },
+            &facts(live),
+        )
+    }
+
+    fn decide_review(subject: AuthenticatedSubject, live: LiveAdminStatus) -> PolicyDecision {
+        decide(
+            subject,
+            Action::DecideSpamReview,
+            &Resource::SpamReviewRequest { id: 1 },
+            &Scope::Chat { chat_id: -200 },
+            &facts(live),
+        )
+    }
+
+    #[test]
+    fn configured_reviewer_and_owner_allow_without_live_evidence() {
+        // First phase: live lookup must not be required (adapter skips it).
+        for live in [LiveAdminStatus::NotFetched, LiveAdminStatus::Unavailable] {
+            assert_eq!(decide_review(user(REVIEWER), live), PolicyDecision::Allow);
+            assert_eq!(decide_review(user(OWNER), live), PolicyDecision::Allow);
+        }
+    }
+
+    #[test]
+    fn spam_review_allows_live_admin_and_denies_member() {
+        assert_eq!(
+            decide_review(user(ADMIN), LiveAdminStatus::Admin),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide_review(user(MEMBER), LiveAdminStatus::NotAdmin),
+            PolicyDecision::Deny {
+                reason: DenyReason::NotReviewerOrChatAdmin,
+                evidence_unavailable: false,
+            }
+        );
+    }
+
+    #[test]
+    fn spam_review_fails_closed_without_evidence() {
+        for live in [LiveAdminStatus::Unavailable, LiveAdminStatus::NotFetched] {
+            let decision = decide_review(user(MEMBER), live);
+            assert!(!decision.is_allow(), "{live:?}");
+            assert!(decision.evidence_unavailable(), "{live:?}");
+        }
+    }
+
+    #[test]
+    fn report_decision_ignores_reviewers() {
+        // Reviewers are not report deciders: live evidence decides.
+        assert_eq!(
+            decide_report(user(REVIEWER), LiveAdminStatus::NotAdmin),
+            PolicyDecision::Deny {
+                reason: DenyReason::NotChatAdmin,
+                evidence_unavailable: false,
+            }
+        );
+        assert_eq!(
+            decide_report(user(REVIEWER), LiveAdminStatus::Admin),
+            PolicyDecision::Allow
+        );
+        // Owner short-circuits live evidence exactly as before.
+        assert_eq!(
+            decide_report(user(OWNER), LiveAdminStatus::NotFetched),
+            PolicyDecision::Allow
+        );
+        assert!(decide_report(user(MEMBER), LiveAdminStatus::Unavailable).evidence_unavailable());
+    }
+
+    #[test]
+    fn anonymous_missing_and_invalid_actors_never_allow() {
+        for subject in [
+            AuthenticatedSubject::TelegramAnonymousChat { chat_id: -100 },
+            AuthenticatedSubject::Missing,
+            user(0),
+            user(-5),
+        ] {
+            let decision = decide_review(subject, LiveAdminStatus::Admin);
+            assert!(!decision.is_allow(), "{subject:?}");
+        }
+        match decide_review(AuthenticatedSubject::Missing, LiveAdminStatus::Admin) {
+            PolicyDecision::Deny { reason, .. } => {
+                assert_eq!(reason, DenyReason::AnonymousOrMissingActor)
+            }
+            PolicyDecision::Allow => panic!("missing subject must deny"),
+        }
+    }
+
+    #[test]
+    fn bot_self_follows_the_same_configured_and_live_rules() {
+        // Characterization pin: a bot actor (`from.is_bot` / BotSelf)
+        // currently reaches the same checks as a human for these actions.
+        let bot = AuthenticatedSubject::BotSelf { user_id: ADMIN };
+        assert_eq!(
+            decide_review(bot, LiveAdminStatus::Admin),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide_review(
+                AuthenticatedSubject::BotSelf { user_id: REVIEWER },
+                LiveAdminStatus::NotFetched
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide_review(
+                AuthenticatedSubject::TelegramUser {
+                    user_id: ADMIN,
+                    is_bot: true
+                },
+                LiveAdminStatus::Admin
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn notspam_uses_the_spam_review_rule() {
+        let decision = decide(
+            user(MEMBER),
+            Action::RecordNotSpam,
+            &Resource::NotSpamTarget {
+                chat_id: -100,
+                user_id: MEMBER,
+            },
+            &Scope::Chat { chat_id: -100 },
+            &facts(LiveAdminStatus::NotAdmin),
+        );
+        assert_eq!(
+            decision,
+            PolicyDecision::Deny {
+                reason: DenyReason::NotReviewerOrChatAdmin,
+                evidence_unavailable: false,
+            }
+        );
+    }
+}
