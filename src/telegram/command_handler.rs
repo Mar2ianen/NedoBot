@@ -449,24 +449,70 @@ async fn handle_notspam_command(
     reason: &str,
     actor: actions::ActorIdentity,
 ) -> ResponseResult<()> {
-    let Some(author_id) = actor.telegram_user_id() else {
-        return Ok(());
-    };
-    let is_reviewer = state.config.reviewer_user_ids().contains(&author_id)
-        || state.config.owner_telegram_id == Some(author_id);
-    if !is_reviewer {
-        match is_chat_admin(bot.inner(), msg.chat.id.0, author_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                send_command_reply_html(bot, msg, state, "Недостаточно прав.").await?;
-                return Ok(());
-            }
-            Err(err) => {
-                tracing::error!(%err, "failed to verify /notspam actor");
-                send_command_reply_html(bot, msg, state, "Не удалось проверить права.").await?;
-                return Ok(());
+    let subject = match actor {
+        actions::ActorIdentity::Human { user_id } => {
+            crate::features::permissions::AuthenticatedSubject::TelegramUser {
+                user_id,
+                is_bot: false,
             }
         }
+        actions::ActorIdentity::Bot { user_id } => {
+            crate::features::permissions::AuthenticatedSubject::BotSelf { user_id }
+        }
+        actions::ActorIdentity::AnonymousChat { chat_id } => {
+            crate::features::permissions::AuthenticatedSubject::TelegramAnonymousChat { chat_id }
+        }
+        actions::ActorIdentity::Missing => {
+            crate::features::permissions::AuthenticatedSubject::Missing
+        }
+    };
+    let Some(author_id) = subject.telegram_user_id() else {
+        return Ok(());
+    };
+    let facts = |live_admin| crate::features::permissions::PolicyFacts {
+        owner_id: state.config.owner_telegram_id,
+        reviewer_ids: state.config.reviewer_user_ids(),
+        live_admin,
+    };
+    use crate::features::permissions::LiveAdminStatus;
+    let resource = crate::features::permissions::Resource::NotSpamTarget {
+        chat_id: msg.chat.id.0,
+        user_id: author_id,
+    };
+    let scope = crate::features::permissions::Scope::Chat {
+        chat_id: msg.chat.id.0,
+    };
+    let mut decision = crate::features::permissions::decide(
+        subject,
+        crate::features::permissions::Action::RecordNotSpam,
+        &resource,
+        &scope,
+        &facts(LiveAdminStatus::NotFetched),
+    );
+    if !decision.is_allow() && decision.evidence_unavailable() {
+        let live = match is_chat_admin(bot.inner(), msg.chat.id.0, author_id).await {
+            Ok(true) => LiveAdminStatus::Admin,
+            Ok(false) => LiveAdminStatus::NotAdmin,
+            Err(err) => {
+                tracing::error!(%err, "failed to verify /notspam actor");
+                LiveAdminStatus::Unavailable
+            }
+        };
+        decision = crate::features::permissions::decide(
+            subject,
+            crate::features::permissions::Action::RecordNotSpam,
+            &resource,
+            &scope,
+            &facts(live),
+        );
+        if decision.evidence_unavailable() {
+            send_command_reply_html(bot, msg, state, "Не удалось проверить права.").await?;
+            return Ok(());
+        }
+    }
+    if !decision.is_allow() {
+        send_command_reply_html(bot, msg, state, "Недостаточно прав.").await?;
+        return Ok(());
     }
     if reports::report_target_context(msg, &state.config).is_err() {
         send_command_reply_html(

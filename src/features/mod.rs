@@ -33,6 +33,7 @@ pub mod memory;
 pub mod new_user_analysis;
 #[cfg(feature = "moderation")]
 pub mod new_user_audit;
+pub mod permissions;
 #[cfg(feature = "moderation")]
 pub mod qr_url;
 #[cfg(feature = "moderation")]

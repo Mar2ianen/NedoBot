@@ -24,20 +24,6 @@ pub(super) enum ActorIdentity {
     Missing,
 }
 
-#[cfg(any(feature = "moderation", feature = "manual-moderation"))]
-impl ActorIdentity {
-    pub(super) fn telegram_user_id(self) -> Option<i64> {
-        match self {
-            Self::Human { user_id } | Self::Bot { user_id } => Some(user_id),
-            Self::AnonymousChat { chat_id } => {
-                let _anonymous_chat_id = chat_id;
-                None
-            }
-            Self::Missing => None,
-        }
-    }
-}
-
 #[cfg(feature = "ask")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplyTarget {
