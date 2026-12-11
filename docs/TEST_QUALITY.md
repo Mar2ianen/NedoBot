@@ -71,3 +71,27 @@
 ## 8. Качественный review checklist
 
 Спроси: «Если разработчик случайно поменяет `deny` на `allow`, опустит revision check, перенесёт send после commit, проигнорирует одно hidden entity или разрешит `youtube.com.evil.tld`, **какой именно тест покраснеет?**». Если ответа нет — тестов недостаточно, даже если coverage 100%.
+
+## 9. Инфраструктура тестирования (fast / nightly)
+
+По состоянию на интеграцию testing-infra (декабрь 2026, уровень teloxide-fork `next` без Lean):
+
+| Lane | Триггер | Что выполняет |
+|---|---|---|
+| `lint` (CI) | каждый PR/push/merge_group | `cargo fmt --check`, clippy `-D warnings`, `cargo doc` с `-D warnings`, `cargo deny check` (конфиг `deny.toml`, пин cargo-deny 0.22.3) |
+| `test` (CI) | каждый PR/push/merge_group | существующий checked-suite (`run_cargo_test_checked.py`): workspace-тесты, disposable PostgreSQL, feature-матрица, fixed-seed fuzz smoke |
+| `stress-and-mutation` (nightly, пн) | schedule/dispatch | `run_quality_nightly.sh` (seed-матрица), 12 fuzz-таргетов по 30с + upload reproducers при падении, targeted cargo-mutants 27.1.0 |
+| `stateful-postgres` (nightly) | schedule/dispatch | PG lifecycle/stateful кейсы на disposable БД |
+| `gamma-pilot` (nightly) | schedule/dispatch | cargo-gamma 0.9.0 relational-only по одному файлу/оракулу (A/B против cargo-mutants; отдельный раннер — отдельный бюджет) |
+| `nextest-and-feature-matrix` (nightly) | schedule/dispatch | nextest 0.9.152 по сгенерированным property-сьютам (ускоритель, не замена checked-раннеру и не doctests), cargo-hack 0.6.48 `--each-feature` по сабкрейтам |
+| `miri-smoke` | только workflow_dispatch | целевой Miri smoke по чистой scheduler-логике agent-runtime |
+| `coverage` | dispatch | llvm-cov + diff-coverage по disposable PG |
+
+Решения и их обоснование:
+
+- **Toolchain запинен** (`rust-toolchain.toml`, 1.98.1); fuzz-nightly ставится в CI отдельной датированной версией (`nightly-2026-09-17`), а не плавающим `nightly`.
+- **Loom не применяется**: в проде нет `unsafe`, конкуренция — tokio-примитивы и PostgreSQL CAS/lease, которые loom не моделирует; loom-модель самодельной копии была бы фейком. Замена — reference-модели в `tests/support/quality/` и PG adversarial-трейсы. Пересмотр — только если появится настоящий concurrent/`unsafe` примитив с явными границами модели.
+- **Miri — только целевой smoke**: прод-`unsafe` равен нулю (единственный `unsafe` — тестовая мутация env, которую Miri осмысленно не поддерживает). Полный `cargo miri test` workspace дал бы медленный шум, а не UB-гарантии.
+- **cargo-hack не гоняется по руту powerset'ом**: фичи рута — маркеры поверх запрещённых комбинаций (например `flood` в default запрещён ассертом на граф зависимостей); полная матрица остаётся в `scripts/test_feature_matrix.sh`, hack покрывает сабкрейты.
+- **Mutation без workspace-% гейта**: группы в `scripts/run_targeted_mutations.sh` мутируют только файлы с независимым оракулом; выживший мутант — сигнал, а не автоматический блокер.Gamma — второй мутатор на том же файле для A/B сравнения.
+- **Perf без прод-данных**: hand-rolled median-of-7 харнессы `examples/bench_emoji_analyzer`, `examples/bench_url_targets`, `crates/nedobot-qr/examples/bench_scan` на синтетических входах; Criterion не вводился (как и в teloxide-next).

@@ -4,14 +4,70 @@ on:
   push:
     branches: [main, dev, "agent/**", "codex/**", "migration/teloxide-0.18"]
   pull_request:
+  merge_group:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
 jobs:
-  rust:
+  lint:
+    name: fmt/clippy/doc/deny
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (pinned, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check documentation links
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --locked --no-deps
+
+      - name: Audit dependencies (cargo-deny, config in deny.toml)
+        run: |
+          cargo install cargo-deny --version 0.22.3 --locked
+          cargo deny --locked check advisories licenses bans sources
+
+  ci-pass:
+    name: CI succeeded
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [lint, test]
+    steps:
+      - name: Check whether the needed jobs succeeded or failed
+        uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe # release/v1
+        with:
+          jobs: ${{ toJSON(needs) }}
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     services:
       postgres:
         image: pgvector/pgvector:0.8.2-pg16-bookworm
@@ -28,16 +84,18 @@ jobs:
           --health-retries 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          toolchain: stable
+          persist-credentials: false
+
+      - name: Install Rust (pinned, see rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: "1.98.1"
           components: rustfmt, clippy
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
 
       - name: Check release installer isolation and concurrency
         run: |
@@ -69,19 +127,24 @@ jobs:
 
       - name: Install pinned cargo-fuzz for deterministic MCP smoke
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
           cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Run fixed-seed MCP fuzz smoke
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
-          cargo +nightly fuzz run mcp_jsonrpc -- -runs=1000 -seed=726238597 -max_len=131072 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_tool_args -- -runs=1000 -seed=726238598 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_db_validation -- -runs=1000 -seed=726238599 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_chat_validation -- -runs=1000 -seed=726238601 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_semantic_validation -- -runs=1000 -seed=726238602 -max_len=65537 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run mcp_http -- -runs=1000 -seed=726238600 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          mkdir -p target/fuzz-inputs/callback_data target/fuzz-inputs/manual_command
+          cp -a fuzz/seeds/callback_data/. target/fuzz-inputs/callback_data/
+          cp -a fuzz/seeds/manual_command/. target/fuzz-inputs/manual_command/
+          cargo +nightly-2026-09-17 fuzz run mcp_jsonrpc -- -runs=1000 -seed=726238597 -max_len=131072 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_tool_args -- -runs=1000 -seed=726238598 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_db_validation -- -runs=1000 -seed=726238599 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_chat_validation -- -runs=1000 -seed=726238601 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_semantic_validation -- -runs=1000 -seed=726238602 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run mcp_http -- -runs=1000 -seed=726238600 -max_len=65537 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run callback_data target/fuzz-inputs/callback_data -- -runs=1000 -seed=726238603 -max_len=4096 -rss_limit_mb=2048 -timeout=10
+          cargo +nightly-2026-09-17 fuzz run manual_command target/fuzz-inputs/manual_command -- -runs=1000 -seed=726238604 -max_len=4096 -rss_limit_mb=2048 -timeout=10
 
       - name: Check supported default and feature-disabled config matrix
         run: sh scripts/test_feature_matrix.sh
@@ -109,9 +172,6 @@ jobs:
 
       - name: Test Telegram flood shadow projection
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --no-default-features --features flood --lib features::flood_shadow
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Apply PostgreSQL migrations
         env:

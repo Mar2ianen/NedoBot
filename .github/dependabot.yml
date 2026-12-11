@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Keep the SHA-pinned workflow actions current. Cargo is intentionally
+  # not automated yet: the workspace pins several crates with exact `=`
+  # versions and git revs (see Cargo.toml), so lockfile-only updates would
+  # produce unmergeable PRs; dependency bumps stay a deliberate review.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
