@@ -277,10 +277,7 @@ fn string_is_sensitive(leaf: &str, value: &str) -> bool {
     {
         return true;
     }
-    if lower_leaf.contains("url") && value.contains("/+") {
-        return true;
-    }
-    false
+    lower_leaf.contains("url") && value.contains("/+")
 }
 
 fn sanitize(value: &toml::Value, leaf: &str) -> toml::Value {
