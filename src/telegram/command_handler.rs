@@ -99,7 +99,12 @@ pub async fn handle_command(
             | Command::UserStatus(_)
             | Command::Me(_)
     );
-    if is_stats_command && !managed_chat_allows(config, msg.chat.id.0, |chat| chat.stats) {
+    // Private chats have no managed chat to scope statistics to; they use
+    // the primary discussion chat as the read scope (see CommandContext).
+    if is_stats_command
+        && !msg.chat.is_private()
+        && !managed_chat_allows(config, msg.chat.id.0, |chat| chat.stats)
+    {
         return Ok(());
     }
     #[cfg(feature = "moderation")]
@@ -263,10 +268,14 @@ fn hidden_help_commands(config: &crate::config::Config, chat_id: i64) -> Vec<&'s
     let mut hidden = Vec::new();
     // Help is only reachable in a managed chat or a private chat, so an
     // unmanaged chat id here means private.
-    #[cfg(any(feature = "ask", feature = "voice"))]
     let is_private = config.chat_by_id(chat_id).is_none();
 
-    if !config.chat_allows(chat_id, |chat| chat.stats) {
+    // Diagnostics are owner tooling for private conversations, not part of
+    // the group-facing command surface.
+    if !is_private {
+        hidden.extend(["/db", "/emoji_ids"]);
+    }
+    if !is_private && !config.chat_allows(chat_id, |chat| chat.stats) {
         hidden.extend([
             "/stats_day",
             "/stats_week",
@@ -771,6 +780,7 @@ async fn run_ask_command(
     if let Err(err) = draft_sink.update(ask_progress_preview(
         AskProgress::Preparing,
         use_native_draft,
+        &ask_progress_title(&state.config),
     )) {
         tracing::debug!(%err, "failed to queue initial /ask progress preview");
     }
@@ -837,6 +847,7 @@ async fn run_ask_command(
                     if let Err(err) = draft_sink.update(ask_progress_preview(
                         update,
                         use_native_draft,
+                        &ask_progress_title(&state.config),
                     )) {
                         tracing::debug!(%err, "failed to update ask progress preview");
                     }
@@ -1341,7 +1352,21 @@ fn ask_progress_message(progress: AskProgress) -> &'static str {
 }
 
 #[cfg(feature = "ask")]
-fn ask_progress_preview(progress: AskProgress, use_native_draft: bool) -> InputRichMessage {
+fn ask_progress_title(config: &crate::config::Config) -> String {
+    match config.agent_profile.as_ref() {
+        Some(profile) if !profile.identity.trim().is_empty() => {
+            format!("{} /ask", profile.identity.trim())
+        }
+        _ => "/ask".to_owned(),
+    }
+}
+
+#[cfg(feature = "ask")]
+fn ask_progress_preview(
+    progress: AskProgress,
+    use_native_draft: bool,
+    title: &str,
+) -> InputRichMessage {
     let message = ask_progress_message(progress);
     if !use_native_draft {
         return InputRichMessage::markdown(message);
@@ -1349,7 +1374,7 @@ fn ask_progress_preview(progress: AskProgress, use_native_draft: bool) -> InputR
 
     InputRichMessage::blocks([
         InputRichBlock::Heading(InputRichBlockSectionHeading {
-            text: RichText::from("NedoBot /ask"),
+            text: RichText::from(title.to_owned()),
             size: 2,
         }),
         InputRichBlock::Thinking(InputRichBlockThinking {
@@ -1719,6 +1744,8 @@ mod tests {
             "/mute",
             "/ban",
             "/warn",
+            "/db",
+            "/emoji_ids",
         ] {
             assert!(
                 !tokens.iter().any(|token| token == unexpected),
@@ -1742,6 +1769,30 @@ mod tests {
             assert!(
                 !tokens.iter().any(|token| token == unexpected),
                 "{unexpected}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_lists_stats_commands_in_private_chat() {
+        let config = stats_only_config();
+        // An unmanaged chat id is a private chat: statistics there read the
+        // primary discussion chat scope, so they must stay listed.
+        let tokens = help_command_tokens(&config, 5939287960);
+        for expected in [
+            "/me",
+            "/userstats",
+            "/stats_day",
+            "/topmsg",
+            "/db",
+            "/emoji_ids",
+        ] {
+            assert!(tokens.iter().any(|token| token == expected), "{expected}");
+        }
+        for unexpected in ["/ask", "/transcribe", "/format_test", "/ban"] {
+            assert!(
+                !tokens.iter().any(|token| token == unexpected),
+                "{unexpected} must stay hidden in a stats-only private help"
             );
         }
     }
@@ -1792,8 +1843,9 @@ mod tests {
     #[cfg(feature = "ask")]
     #[test]
     fn ask_progress_uses_thinking_only_for_native_drafts() {
-        let native = serde_json::to_value(ask_progress_preview(AskProgress::Preparing, true))
-            .expect("native progress should serialize");
+        let native =
+            serde_json::to_value(ask_progress_preview(AskProgress::Preparing, true, "/ask"))
+                .expect("native progress should serialize");
         let native_blocks = native["blocks"].as_array().expect("native blocks");
         assert!(
             native_blocks
@@ -1801,10 +1853,41 @@ mod tests {
                 .any(|block| { block["type"].as_str() == Some("thinking") })
         );
 
-        let edit = serde_json::to_value(ask_progress_preview(AskProgress::Preparing, false))
-            .expect("edit progress should serialize");
+        let edit =
+            serde_json::to_value(ask_progress_preview(AskProgress::Preparing, false, "/ask"))
+                .expect("edit progress should serialize");
         assert!(edit["markdown"].is_string());
         assert!(edit["blocks"].is_null());
+    }
+
+    #[cfg(feature = "ask")]
+    #[test]
+    fn ask_progress_title_uses_agent_identity_without_brand_fallback() {
+        let mut config = crate::config::test_config();
+        assert_eq!(ask_progress_title(&config), "/ask");
+        config.agent_profile = Some(crate::features::ask::profile::AgentProfile {
+            key: "test".to_string(),
+            identity: "Custom".to_string(),
+            display_name: "Custom".to_string(),
+            community_context: "Test".to_string(),
+            system_prompt: "prompt".to_string(),
+            response_style: String::new(),
+            capability_document: None,
+            model_route: "ask".to_string(),
+            tool_allowlist: Vec::new(),
+            budgets: crate::llm::profiles::AgentBudgets {
+                max_steps: 1,
+                max_tool_calls: 1,
+                action_timeout_sec: 1,
+                total_timeout_sec: 1,
+                max_output_tokens: 1,
+            },
+            memory: crate::llm::profiles::AgentMemoryConfig {
+                enabled: false,
+                ..crate::llm::profiles::AgentMemoryConfig::default()
+            },
+        });
+        assert_eq!(ask_progress_title(&config), "Custom /ask");
     }
 
     #[cfg(feature = "ask")]

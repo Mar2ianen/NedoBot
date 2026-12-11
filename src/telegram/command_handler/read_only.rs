@@ -72,7 +72,7 @@ async fn dispatch_utility(
             crate::telegram::ping::handle(bot, msg, state, &args).await?;
         }
         Command::Db => {
-            let row: (i64,) = sqlx::query_as("select 1::bigint")
+            let _: (i64,) = sqlx::query_as("select 1::bigint")
                 .fetch_one(&state.pool)
                 .await
                 .map_err(|err| {
@@ -81,7 +81,7 @@ async fn dispatch_utility(
                         std::io::Error::other("database check failed").into(),
                     )
                 })?;
-            send_command_html(bot, msg, state, format!("db ok: {}", row.0)).await?;
+            send_command_html(bot, msg, state, "PostgreSQL: OK").await?;
         }
         Command::Memory => {
             send_memory_notes(bot, msg.chat.id, &state.pool, command_audience(msg, state)).await?;
@@ -95,6 +95,17 @@ async fn dispatch_utility(
 struct ChatScope {
     output_chat: ChatId,
     stats_chat_id: i64,
+}
+
+/// Statistics read scope: the invoking chat in groups, or the primary
+/// discussion chat in private chats (which have no managed chat scope).
+/// The reply itself always goes to `output_chat`.
+fn stats_scope_chat_id(discussion_chat_id: i64, chat_id: i64, is_private: bool) -> i64 {
+    if is_private {
+        discussion_chat_id
+    } else {
+        chat_id
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +139,11 @@ impl<'a> CommandContext<'a> {
             state,
             scope: ChatScope {
                 output_chat: message.chat.id,
-                stats_chat_id: message.chat.id.0,
+                stats_chat_id: stats_scope_chat_id(
+                    state.config.discussion_chat_id,
+                    message.chat.id.0,
+                    message.chat.is_private(),
+                ),
             },
             actor: Actor {
                 reply_user_id: super::reply_user_id(message),
@@ -143,7 +158,7 @@ impl<'a> CommandContext<'a> {
 mod tests {
     use teloxide::utils::command::BotCommands;
 
-    use super::{ReadOnlyRoute, route_kind};
+    use super::{ReadOnlyRoute, route_kind, stats_scope_chat_id};
     use crate::telegram::commands::Command;
 
     #[test]
@@ -169,5 +184,16 @@ mod tests {
 
         let command = Command::parse("/emoji_ids", "nedobot").expect("utility command parses");
         assert_eq!(route_kind(&command), None);
+    }
+
+    #[test]
+    fn stats_scope_uses_invoking_chat_in_groups() {
+        assert_eq!(stats_scope_chat_id(-1002, -1002, false), -1002);
+        assert_eq!(stats_scope_chat_id(-1002, -1003, false), -1003);
+    }
+
+    #[test]
+    fn stats_scope_uses_discussion_chat_in_private() {
+        assert_eq!(stats_scope_chat_id(-1002, 5939287960, true), -1002);
     }
 }
