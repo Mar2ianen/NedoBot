@@ -5,7 +5,7 @@ use crate::features::stats::report::{
     send_user_stats,
 };
 use crate::features::stats::strings::StatsStrings;
-use crate::features::stats::types::StatsPeriod;
+use crate::features::stats::types::{StatsPeriod, StatsRender};
 use crate::state::AppState;
 use crate::telegram::commands::Command;
 
@@ -21,7 +21,8 @@ pub(super) async fn dispatch(
         Command::Status(args)
         | Command::TopWord(args)
         | Command::UserStats(args)
-        | Command::UserStatus(args) => super::super::raw_message_args(msg).unwrap_or(args),
+        | Command::UserStatus(args)
+        | Command::Me(args) => super::super::raw_message_args(msg).unwrap_or(args),
         Command::StatsDay(args)
         | Command::StatsWeek(args)
         | Command::StatsMonth(args)
@@ -156,17 +157,42 @@ pub(super) async fn dispatch(
             .await?;
         }
         Command::UserStats(_target) | Command::UserStatus(_target) => {
-            let args = super::super::parse_user_stats_args(raw_args);
-            let fallback_user_id = context.actor.reply_user_id.or(context.actor.sender_user_id);
+            let (target, fallback_user_id, render) = resolve_user_stats_target(
+                raw_args,
+                context.actor.reply_user_id,
+                context.actor.sender_user_id,
+                false,
+            );
             send_user_stats(
                 context.bot,
                 context.scope.output_chat,
                 pool,
                 &context.state.config,
                 context.scope.stats_chat_id,
-                args.target.as_deref(),
+                target.as_deref(),
                 fallback_user_id,
-                args.render,
+                render,
+                &strings,
+                context.audience.0,
+            )
+            .await?;
+        }
+        Command::Me(_target) => {
+            let (target, fallback_user_id, render) = resolve_user_stats_target(
+                raw_args,
+                context.actor.reply_user_id,
+                context.actor.sender_user_id,
+                true,
+            );
+            send_user_stats(
+                context.bot,
+                context.scope.output_chat,
+                pool,
+                &context.state.config,
+                context.scope.stats_chat_id,
+                target.as_deref(),
+                fallback_user_id,
+                render,
                 &strings,
                 context.audience.0,
             )
@@ -175,4 +201,60 @@ pub(super) async fn dispatch(
         _ => unreachable!("only stats commands are routed here"),
     }
     Ok(())
+}
+
+/// Resolve explicit target, fallback user and render for the `/userstats`
+/// family. `force_self` (`/me`) ignores the reply author: without an explicit
+/// target the command always describes its sender.
+fn resolve_user_stats_target(
+    raw_args: &str,
+    reply_user_id: Option<i64>,
+    sender_user_id: Option<i64>,
+    force_self: bool,
+) -> (Option<String>, Option<i64>, StatsRender) {
+    let args = super::super::parse_user_stats_args(raw_args);
+    let fallback_user_id = if force_self {
+        sender_user_id
+    } else {
+        reply_user_id.or(sender_user_id)
+    };
+    (args.target, fallback_user_id, args.render)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_user_stats_target;
+    use crate::features::stats::types::StatsRender;
+
+    #[test]
+    fn me_without_target_ignores_reply_author() {
+        let (target, fallback, render) = resolve_user_stats_target("", Some(111), Some(222), true);
+        assert_eq!(target, None);
+        assert_eq!(fallback, Some(222));
+        assert_eq!(render, StatsRender::Rich);
+    }
+
+    #[test]
+    fn userstats_without_target_uses_reply_author() {
+        let (target, fallback, _) = resolve_user_stats_target("", Some(111), Some(222), false);
+        assert_eq!(target, None);
+        assert_eq!(fallback, Some(111));
+    }
+
+    #[test]
+    fn me_with_explicit_target_keeps_target_and_flags() {
+        let (target, fallback, render) =
+            resolve_user_stats_target("333 -p", Some(111), Some(222), true);
+        assert_eq!(target.as_deref(), Some("333"));
+        assert_eq!(fallback, Some(222));
+        assert_eq!(render, StatsRender::Html);
+    }
+
+    #[test]
+    fn me_with_only_flags_uses_sender() {
+        let (target, fallback, render) = resolve_user_stats_target("-p -e", None, Some(222), true);
+        assert_eq!(target, None);
+        assert_eq!(fallback, Some(222));
+        assert_eq!(render, StatsRender::Html);
+    }
 }
