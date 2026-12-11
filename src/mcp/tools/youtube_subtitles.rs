@@ -18,7 +18,7 @@ use tokio::{
 };
 use url::Url;
 
-use super::{invalid_arguments, read_error};
+use super::{internal_error, invalid_params};
 
 pub const ENABLED_ENV: &str = "MCP_YOUTUBE_SUBTITLES_ENABLED";
 pub const COMMAND_ENV: &str = "MCP_YOUTUBE_SUBTITLES_COMMAND";
@@ -130,7 +130,7 @@ impl YoutubeSubtitlesService {
         &self,
         video_id: &str,
         url: &str,
-    ) -> Result<Option<Arc<Transcript>>, rmcp::ErrorData> {
+    ) -> Result<Option<Arc<Transcript>>, crate::mcp::tools::ToolError> {
         if let Some(transcript) = self.cached(video_id).await {
             return Ok(Some(transcript));
         }
@@ -138,7 +138,7 @@ impl YoutubeSubtitlesService {
         let _permit = self
             .fetch_permit
             .try_acquire()
-            .map_err(|_| read_error("subtitle provider is busy; retry shortly"))?;
+            .map_err(|_| internal_error("subtitle provider is busy; retry shortly"))?;
         if let Some(transcript) = self.cached(video_id).await {
             return Ok(Some(transcript));
         }
@@ -234,9 +234,9 @@ fn validate_subtitle_request(
     input: GetSubtitlesInput,
     max_videos: usize,
     max_chars: usize,
-) -> Result<SubtitleRequestPlan, rmcp::ErrorData> {
+) -> Result<SubtitleRequestPlan, crate::mcp::tools::ToolError> {
     if input.urls.is_empty() || input.urls.len() > max_videos {
-        return Err(invalid_arguments(format!(
+        return Err(invalid_params(format!(
             "urls must contain between 1 and {max_videos} video URLs"
         )));
     }
@@ -244,14 +244,13 @@ fn validate_subtitle_request(
         .urls
         .iter()
         .map(|requested| {
-            canonical_video_url(requested).ok_or_else(|| {
-                invalid_arguments("only direct HTTPS YouTube video URLs are accepted")
-            })
+            canonical_video_url(requested)
+                .ok_or_else(|| invalid_params("only direct HTTPS YouTube video URLs are accepted"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let budget = input.max_chars.unwrap_or(DEFAULT_PAGE_CHARS.min(max_chars));
     if budget == 0 || budget > max_chars {
-        return Err(invalid_arguments(
+        return Err(invalid_params(
             "max_chars exceeds the configured page budget",
         ));
     }
@@ -260,10 +259,10 @@ fn validate_subtitle_request(
         .as_ref()
         .is_some_and(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        return Err(invalid_arguments("invalid transcript_id"));
+        return Err(invalid_params("invalid transcript_id"));
     }
     if budget < urls.len() {
-        return Err(invalid_arguments(
+        return Err(invalid_params(
             "page budget must allow at least one character per video",
         ));
     }
@@ -278,9 +277,9 @@ fn validate_subtitle_request(
 pub async fn get_subtitles(
     service: Option<&YoutubeSubtitlesService>,
     input: GetSubtitlesInput,
-) -> Result<GetSubtitlesOutput, rmcp::ErrorData> {
+) -> Result<GetSubtitlesOutput, crate::mcp::tools::ToolError> {
     let Some(service) = service else {
-        return Err(read_error("YouTube subtitles are disabled"));
+        return Err(internal_error("YouTube subtitles are disabled"));
     };
     let config = &service.config;
     let plan = validate_subtitle_request(input, config.max_videos, config.max_chars)?;
@@ -305,9 +304,9 @@ fn subtitle_page(
     offset: usize,
     limit: usize,
     expected_id: Option<&str>,
-) -> Result<YoutubeSubtitle, rmcp::ErrorData> {
+) -> Result<YoutubeSubtitle, crate::mcp::tools::ToolError> {
     if limit == 0 {
-        return Err(invalid_arguments("subtitle page limit must be positive"));
+        return Err(invalid_params("subtitle page limit must be positive"));
     }
     let mut video = YoutubeSubtitle {
         video_id: String::new(),
@@ -325,7 +324,7 @@ fn subtitle_page(
     };
     let Some(transcript) = transcript else {
         if expected_id.is_some() {
-            return Err(read_error(
+            return Err(internal_error(
                 "subtitle version is no longer available; restart at offset 0",
             ));
         }
@@ -333,11 +332,13 @@ fn subtitle_page(
         return Ok(video);
     };
     if expected_id.is_some_and(|id| id != transcript.id) {
-        return Err(read_error("subtitle version changed; restart at offset 0"));
+        return Err(internal_error(
+            "subtitle version changed; restart at offset 0",
+        ));
     }
     video.total_chars = transcript.text.chars().count();
     if offset > video.total_chars {
-        return Err(invalid_arguments("offset exceeds transcript length"));
+        return Err(invalid_params("offset exceeds transcript length"));
     }
     let text: String = transcript.text.chars().skip(offset).take(limit).collect();
     video.returned_chars = text.chars().count();
@@ -401,7 +402,7 @@ pub mod fuzz_support {
         input: GetSubtitlesInput,
         max_videos: usize,
         max_chars: usize,
-    ) -> Result<(usize, usize, usize), rmcp::ErrorData> {
+    ) -> Result<(usize, usize, usize), crate::mcp::tools::ToolError> {
         let plan = validate_subtitle_request(input, max_videos, max_chars)?;
         Ok((plan.urls.len(), plan.offset, plan.page_chars))
     }
@@ -413,7 +414,7 @@ pub mod fuzz_support {
         offset: usize,
         limit: usize,
         expected_id: Option<&str>,
-    ) -> Result<YoutubeSubtitle, rmcp::ErrorData> {
+    ) -> Result<YoutubeSubtitle, crate::mcp::tools::ToolError> {
         let transcript = Transcript {
             text: text.to_owned(),
             language: language.to_owned(),
@@ -427,7 +428,7 @@ pub mod fuzz_support {
 async fn fetch_one(
     config: &YoutubeSubtitlesConfig,
     canonical_url: &str,
-) -> Result<Option<Transcript>, rmcp::ErrorData> {
+) -> Result<Option<Transcript>, crate::mcp::tools::ToolError> {
     let deadline = Instant::now() + config.timeout;
     // yt-dlp скачивает ВСЕ запрошенные языки. Ошибка перевода en после успешного
     // ru не должна ломать результат: выбираем первую доступную исходную дорожку.
@@ -435,7 +436,7 @@ async fn fetch_one(
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| read_error("subtitle provider timed out"))?;
+            .ok_or_else(|| internal_error("subtitle provider timed out"))?;
         let single = YoutubeSubtitlesConfig {
             languages: language.to_owned(),
             timeout: remaining,
@@ -451,9 +452,9 @@ async fn fetch_one(
 async fn fetch_one_language(
     config: &YoutubeSubtitlesConfig,
     canonical_url: &str,
-) -> Result<Option<Transcript>, rmcp::ErrorData> {
+) -> Result<Option<Transcript>, crate::mcp::tools::ToolError> {
     let temp_dir =
-        tempfile::tempdir().map_err(|_| read_error("subtitle temp directory unavailable"))?;
+        tempfile::tempdir().map_err(|_| internal_error("subtitle temp directory unavailable"))?;
     let output_template = temp_dir.path().join("%(id)s.%(language)s.%(ext)s");
     let mut child = Command::new(&config.command)
         .args([
@@ -487,11 +488,11 @@ async fn fetch_one_language(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| read_error("subtitle provider could not be started"))?;
+        .map_err(|_| internal_error("subtitle provider could not be started"))?;
     let mut stderr = child
         .stderr
         .take()
-        .ok_or_else(|| read_error("subtitle provider output unavailable"))?;
+        .ok_or_else(|| internal_error("subtitle provider output unavailable"))?;
     let output_future = async {
         let drain = async {
             let mut prefix = Vec::new();
@@ -506,10 +507,10 @@ async fn fetch_one_language(
     };
     let (status, stderr) = timeout(config.timeout, output_future)
         .await
-        .map_err(|_| read_error("subtitle provider timed out"))?
-        .map_err(|_| read_error("subtitle provider could not be started"))?;
+        .map_err(|_| internal_error("subtitle provider timed out"))?
+        .map_err(|_| internal_error("subtitle provider could not be started"))?;
     if !status.success() {
-        return Err(read_error(
+        return Err(internal_error(
             if String::from_utf8_lossy(&stderr).contains("HTTP Error 429") {
                 "YouTube rate-limited subtitle requests; try again later"
             } else {
@@ -520,12 +521,12 @@ async fn fetch_one_language(
 
     let mut files = tokio::fs::read_dir(temp_dir.path())
         .await
-        .map_err(|_| read_error("subtitle output unavailable"))?;
+        .map_err(|_| internal_error("subtitle output unavailable"))?;
     let mut candidates = Vec::new();
     while let Some(entry) = files
         .next_entry()
         .await
-        .map_err(|_| read_error("subtitle output unavailable"))?
+        .map_err(|_| internal_error("subtitle output unavailable"))?
     {
         if entry
             .path()
@@ -539,13 +540,13 @@ async fn fetch_one_language(
     for path in candidates {
         let metadata = tokio::fs::metadata(&path)
             .await
-            .map_err(|_| read_error("subtitle output unavailable"))?;
+            .map_err(|_| internal_error("subtitle output unavailable"))?;
         if metadata.len() > MAX_TEXT_FILE_BYTES {
-            return Err(read_error("subtitle file exceeds the safe size limit"));
+            return Err(internal_error("subtitle file exceeds the safe size limit"));
         }
         let contents = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|_| read_error("subtitle output was not valid UTF-8"))?;
+            .map_err(|_| internal_error("subtitle output was not valid UTF-8"))?;
         let text = parse_vtt(&contents);
         if !text.is_empty() {
             let language = path
@@ -866,13 +867,13 @@ exit {exit_code}
         assert_eq!(
             subtitle_page(Some(&transcript), 3, 1, Some(&transcript.id))
                 .unwrap_err()
-                .message,
+                .message(),
             "offset exceeds transcript length"
         );
         assert_eq!(
             subtitle_page(Some(&transcript), 0, 0, Some(&transcript.id))
                 .unwrap_err()
-                .code,
+                .code(),
             rmcp::model::ErrorCode::INVALID_PARAMS
         );
     }
@@ -942,7 +943,7 @@ exit {exit_code}
             .await
             .unwrap_err();
         assert!(
-            error.message.contains("partial files"),
+            error.message().contains("partial files"),
             "unexpected provider failure: {error:?}"
         );
         assert!(service.cached("abcdefghijk").await.is_none());
@@ -965,7 +966,7 @@ exit {exit_code}
         let error = get_subtitles(Some(&service), page_input(0, None))
             .await
             .expect_err("provider output larger than the per-file budget must be rejected");
-        assert_eq!(error.message, "subtitle file exceeds the safe size limit");
+        assert_eq!(error.message(), "subtitle file exceeds the safe size limit");
         assert!(service.cached("abcdefghijk").await.is_none());
         assert_eq!(
             std::fs::read_to_string(directory.path().join("calls")).unwrap(),
@@ -999,7 +1000,7 @@ exit {exit_code}
         let error = get_subtitles(Some(&service), page_input(0, None))
             .await
             .expect_err("slow fake provider must hit its local timeout");
-        assert!(error.message.contains("timed out"));
+        assert!(error.message().contains("timed out"));
         assert!(service.cached("abcdefghijk").await.is_none());
 
         let pid = std::fs::read_to_string(&pid_file)
@@ -1058,10 +1059,10 @@ else:
             .await
             .expect_err("provider must fail after its private-address redirect is blocked");
         assert_eq!(
-            error.message,
+            error.message(),
             "subtitle provider failed; partial files were not returned"
         );
-        assert!(!error.message.contains("169.254.169.254"));
+        assert!(!error.message().contains("169.254.169.254"));
     }
 
     #[cfg(unix)]
@@ -1124,7 +1125,7 @@ fi
         let error = get_subtitles(Some(&service), page_input(0, None))
             .await
             .unwrap_err();
-        assert!(error.message.contains("busy"));
+        assert!(error.message().contains("busy"));
         assert!(!directory.path().join("calls").exists());
     }
 
@@ -1174,7 +1175,7 @@ fi
         .await
         .expect_err("non-YouTube URLs must be rejected before subprocess launch");
         assert_eq!(
-            error.message,
+            error.message(),
             "only direct HTTPS YouTube video URLs are accepted"
         );
     }

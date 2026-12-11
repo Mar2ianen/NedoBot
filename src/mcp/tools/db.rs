@@ -6,7 +6,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{invalid_arguments, read_error};
+use super::{internal_error, invalid_params};
 use crate::features::chat_read_api::{ChatReadApi, query};
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -47,7 +47,10 @@ pub struct ReadTextInput {
     pub revision: Option<String>,
 }
 
-pub async fn read_text(api: &ChatReadApi, input: ReadTextInput) -> Result<Value, rmcp::ErrorData> {
+pub async fn read_text(
+    api: &ChatReadApi,
+    input: ReadTextInput,
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let request = query::TextReadRequest {
         table: input.table,
         column: input.column,
@@ -57,12 +60,12 @@ pub async fn read_text(api: &ChatReadApi, input: ReadTextInput) -> Result<Value,
         revision: input.revision,
     };
     query::validate_text_read(api.catalog(), &request)
-        .map_err(|error| invalid_arguments(error.to_string()))?;
+        .map_err(|error| invalid_params(error.to_string()))?;
     api.read_public_text(request).await.map_err(|error| {
         if error.downcast_ref::<query::JsonbValueTooLarge>().is_some() {
-            read_error("JSONB value exceeds the 1 MiB read limit")
+            internal_error("JSONB value exceeds the 1 MiB read limit")
         } else {
-            read_error("text page unavailable or revision changed; restart at offset 0")
+            internal_error("text page unavailable or revision changed; restart at offset 0")
         }
     })
 }
@@ -210,9 +213,12 @@ fn filters(values: Vec<FilterInput>) -> Vec<query::Filter> {
         .collect()
 }
 
-pub async fn select(api: &ChatReadApi, input: SelectInput) -> Result<Value, rmcp::ErrorData> {
+pub async fn select(
+    api: &ChatReadApi,
+    input: SelectInput,
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let offset = query::decode_cursor(input.cursor.as_deref())
-        .map_err(|_| invalid_arguments("invalid cursor"))?;
+        .map_err(|_| invalid_params("invalid cursor"))?;
     let request = query::SelectRequest {
         table: input.table,
         columns: input.columns,
@@ -229,11 +235,11 @@ pub async fn select(api: &ChatReadApi, input: SelectInput) -> Result<Value, rmcp
         offset,
     };
     query::validate_select(api.catalog(), &request)
-        .map_err(|err| invalid_arguments(err.to_string()))?;
+        .map_err(|err| invalid_params(err.to_string()))?;
     let page = api
         .select_public(request)
         .await
-        .map_err(|_| read_error("public select failed"))?;
+        .map_err(|_| internal_error("public select failed"))?;
     Ok(query::page_json(page))
 }
 pub fn validate_fetch_row(
@@ -267,13 +273,16 @@ pub fn validate_fetch_row(
     Ok(request)
 }
 
-pub async fn fetch_row(api: &ChatReadApi, input: FetchRowInput) -> Result<Value, rmcp::ErrorData> {
-    let request = validate_fetch_row(api.catalog(), &input)
-        .map_err(|err| invalid_arguments(err.to_string()))?;
+pub async fn fetch_row(
+    api: &ChatReadApi,
+    input: FetchRowInput,
+) -> Result<Value, crate::mcp::tools::ToolError> {
+    let request =
+        validate_fetch_row(api.catalog(), &input).map_err(|err| invalid_params(err.to_string()))?;
     let page = api
         .select_public(request)
         .await
-        .map_err(|_| read_error("public row lookup failed"))?;
+        .map_err(|_| internal_error("public row lookup failed"))?;
     Ok(fetch_row_output(page.rows.into_iter().next()))
 }
 
@@ -299,21 +308,27 @@ fn validate_full_primary_key(
     }
     Ok(())
 }
-pub async fn count(api: &ChatReadApi, input: CountInput) -> Result<Value, rmcp::ErrorData> {
+pub async fn count(
+    api: &ChatReadApi,
+    input: CountInput,
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let filters = filters(input.filters);
     query::validate_count(api.catalog(), &input.table, &filters)
-        .map_err(|err| invalid_arguments(err.to_string()))?;
+        .map_err(|err| invalid_params(err.to_string()))?;
     let count = api
         .count_public(input.table, filters)
         .await
-        .map_err(|_| read_error("public count failed"))?;
+        .map_err(|_| internal_error("public count failed"))?;
     Ok(count_output(count))
 }
 
 fn count_output(count: i64) -> Value {
     json!({"count": count})
 }
-pub async fn aggregate(api: &ChatReadApi, input: AggregateInput) -> Result<Value, rmcp::ErrorData> {
+pub async fn aggregate(
+    api: &ChatReadApi,
+    input: AggregateInput,
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let request = query::AggregateRequest {
         table: input.table,
         operation: input.operation.into(),
@@ -322,11 +337,11 @@ pub async fn aggregate(api: &ChatReadApi, input: AggregateInput) -> Result<Value
         filters: filters(input.filters),
     };
     query::validate_aggregate(api.catalog(), &request)
-        .map_err(|err| invalid_arguments(err.to_string()))?;
+        .map_err(|err| invalid_params(err.to_string()))?;
     let rows = api
         .aggregate_public(request)
         .await
-        .map_err(|_| read_error("public aggregate failed"))?;
+        .map_err(|_| internal_error("public aggregate failed"))?;
     Ok(aggregate_output(rows))
 }
 
@@ -336,13 +351,13 @@ fn aggregate_output(rows: Vec<Value>) -> Value {
 pub async fn search_text(
     api: &ChatReadApi,
     input: SearchTextInput,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let request = validate_search_text(api.catalog(), &input)
-        .map_err(|err| invalid_arguments(err.to_string()))?;
+        .map_err(|err| invalid_params(err.to_string()))?;
     let page = api
         .select_public(request)
         .await
-        .map_err(|_| read_error("public text search failed"))?;
+        .map_err(|_| internal_error("public text search failed"))?;
     Ok(query::page_json(page))
 }
 

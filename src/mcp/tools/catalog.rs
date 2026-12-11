@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::features::chat_read_api::ChatReadApi;
 
-use super::invalid_arguments;
+use super::invalid_params;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -40,10 +40,10 @@ pub fn list_tables(api: &ChatReadApi) -> ListTablesOutput {
 pub fn describe_table(
     api: &ChatReadApi,
     input: DescribeTableInput,
-) -> Result<DescribeTableOutput, rmcp::ErrorData> {
+) -> Result<DescribeTableOutput, crate::mcp::tools::ToolError> {
     let description = api
         .describe_public_table(&input.table)
-        .ok_or_else(|| invalid_arguments("unknown table"))?;
+        .ok_or_else(|| invalid_params("unknown table"))?;
     Ok(DescribeTableOutput { description })
 }
 

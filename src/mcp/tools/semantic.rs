@@ -4,7 +4,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{invalid_arguments, read_error};
+use super::{internal_error, invalid_params};
 use crate::features::chat_read_api::{ChatReadApi, query};
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -50,7 +50,7 @@ pub async fn list_content(
     table: &'static str,
     text_column: &'static str,
     input: ContentListInput,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let filters =
         content_list_filters(table, text_column, input.query.as_deref(), input.message_id)?;
     let (limit, offset) = content_page(input.limit, input.cursor.as_deref())?;
@@ -66,11 +66,11 @@ pub async fn list_content(
         offset,
     };
     query::validate_select(api.catalog(), &request)
-        .map_err(|error| invalid_arguments(error.to_string()))?;
+        .map_err(|error| invalid_params(error.to_string()))?;
     let page = api
         .select_public(request)
         .await
-        .map_err(|_| read_error("public content list failed"))?;
+        .map_err(|_| internal_error("public content list failed"))?;
     Ok(query::page_json(page))
 }
 
@@ -79,11 +79,11 @@ fn content_list_filters(
     text_column: &str,
     text: Option<&str>,
     message_id: Option<i64>,
-) -> Result<Vec<query::Filter>, rmcp::ErrorData> {
+) -> Result<Vec<query::Filter>, crate::mcp::tools::ToolError> {
     let mut filters = Vec::new();
     if let Some(text) = text {
         if text.trim().is_empty() || text.chars().count() > 256 {
-            return Err(invalid_arguments("query must contain 1..=256 characters"));
+            return Err(invalid_params("query must contain 1..=256 characters"));
         }
         filters.push(query::Filter {
             column: text_column.into(),
@@ -95,7 +95,7 @@ fn content_list_filters(
     }
     if let Some(message_id) = message_id {
         if table != "voice_transcription_jobs" || message_id <= 0 {
-            return Err(invalid_arguments(
+            return Err(invalid_params(
                 "message_id is only supported for voice transcripts",
             ));
         }
@@ -110,74 +110,76 @@ fn content_list_filters(
     Ok(filters)
 }
 
-fn content_page(limit: Option<i64>, cursor: Option<&str>) -> Result<(i64, i64), rmcp::ErrorData> {
+fn content_page(
+    limit: Option<i64>,
+    cursor: Option<&str>,
+) -> Result<(i64, i64), crate::mcp::tools::ToolError> {
     let limit = limit.unwrap_or(10);
     if !(1..=query::MAX_LIMIT).contains(&limit) {
-        return Err(invalid_arguments("limit must be between 1 and 200"));
+        return Err(invalid_params("limit must be between 1 and 200"));
     }
-    let offset =
-        query::decode_cursor(cursor).map_err(|error| invalid_arguments(error.to_string()))?;
+    let offset = query::decode_cursor(cursor).map_err(|error| invalid_params(error.to_string()))?;
     Ok((limit, offset))
 }
 
 pub async fn resolve_user(
     api: &ChatReadApi,
     input: ResolveUserInput,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     validate_resolve_user(&input)?;
     let users = api
         .resolve_users(input.telegram_user_id, input.query.as_deref())
         .await
-        .map_err(|_| read_error("user resolution failed"))?;
+        .map_err(|_| internal_error("user resolution failed"))?;
     Ok(
         json!({"users": users.into_iter().map(|user| json!({"telegram_user_id":user.telegram_user_id,"username":user.username,"display_name":user.display_name,"author_url":public_username_url(user.username.as_deref()),"message_count":user.message_count,"match":user.match_kind,"recommended":user.recommended})).collect::<Vec<_>>() }),
     )
 }
 
-fn validate_resolve_user(input: &ResolveUserInput) -> Result<(), rmcp::ErrorData> {
+fn validate_resolve_user(input: &ResolveUserInput) -> Result<(), crate::mcp::tools::ToolError> {
     if input.telegram_user_id.is_none()
         && input
             .query
             .as_deref()
             .is_none_or(|query| query.trim().is_empty())
     {
-        return Err(invalid_arguments("query or telegram_user_id is required"));
+        return Err(invalid_params("query or telegram_user_id is required"));
     }
     Ok(())
 }
 pub async fn list_chat_notes(
     api: &ChatReadApi,
     input: NotesListInput,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let (limit, offset) = note_page_request(input.limit, input.cursor.as_deref())?;
     let page = api
         .chat_notes(limit, offset)
         .await
-        .map_err(|_| read_error("chat notes lookup failed"))?;
+        .map_err(|_| internal_error("chat notes lookup failed"))?;
     Ok(json!({"notes": page.notes, "has_more": page.has_more, "next_cursor": page.next_cursor}))
 }
 pub async fn list_user_notes(
     api: &ChatReadApi,
     input: UserNotesInput,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let (limit, offset) = note_page_request(input.limit, input.cursor.as_deref())?;
     let page = api
         .user_notes(input.telegram_user_id, limit, offset)
         .await
-        .map_err(|_| read_error("user notes lookup failed"))?;
+        .map_err(|_| internal_error("user notes lookup failed"))?;
     Ok(json!({"notes": page.notes, "has_more": page.has_more, "next_cursor": page.next_cursor}))
 }
 
 fn note_page_request(
     limit: Option<i64>,
     cursor: Option<&str>,
-) -> Result<(i64, i64), rmcp::ErrorData> {
+) -> Result<(i64, i64), crate::mcp::tools::ToolError> {
     let limit = limit.unwrap_or(crate::features::chat_read_api::semantic::MAX_NOTE_PAGE_SIZE);
     if !(1..=crate::features::chat_read_api::semantic::MAX_NOTE_PAGE_SIZE).contains(&limit) {
-        return Err(invalid_arguments("limit must be between 1 and 20"));
+        return Err(invalid_params("limit must be between 1 and 20"));
     }
     let offset =
-        query::decode_cursor(cursor).map_err(|_| invalid_arguments("invalid notes cursor"))?;
+        query::decode_cursor(cursor).map_err(|_| invalid_params("invalid notes cursor"))?;
     Ok((limit, offset))
 }
 
@@ -186,7 +188,7 @@ pub async fn list_view(
     table: &'static str,
     order_column: &'static str,
     filters: Vec<query::Filter>,
-) -> Result<Value, rmcp::ErrorData> {
+) -> Result<Value, crate::mcp::tools::ToolError> {
     let columns = list_view_columns(api, table, order_column)?;
     let page = api
         .select_public(query::SelectRequest {
@@ -201,7 +203,7 @@ pub async fn list_view(
             offset: 0,
         })
         .await
-        .map_err(|_| read_error("public list failed"))?;
+        .map_err(|_| internal_error("public list failed"))?;
     Ok(query::page_json(page))
 }
 
@@ -209,12 +211,12 @@ fn list_view_columns(
     api: &ChatReadApi,
     table_name: &str,
     order_column: &str,
-) -> Result<Vec<String>, rmcp::ErrorData> {
+) -> Result<Vec<String>, crate::mcp::tools::ToolError> {
     let table = api
         .catalog()
         .tables
         .get(table_name)
-        .ok_or_else(|| read_error("invalid public list catalog"))?;
+        .ok_or_else(|| internal_error("invalid public list catalog"))?;
     let mut columns = table.primary_key.clone();
     if !columns.iter().any(|column| column == order_column) {
         columns.push(order_column.to_owned());
@@ -246,14 +248,14 @@ pub mod fuzz_support {
     pub fn note_page(
         limit: Option<i64>,
         cursor: Option<&str>,
-    ) -> Result<(i64, i64), rmcp::ErrorData> {
+    ) -> Result<(i64, i64), crate::mcp::tools::ToolError> {
         note_page_request(limit, cursor)
     }
 
     pub fn content(
         is_voice: bool,
         input: &ContentListInput,
-    ) -> Result<(usize, i64, i64), rmcp::ErrorData> {
+    ) -> Result<(usize, i64, i64), crate::mcp::tools::ToolError> {
         let (table, text_column) = if is_voice {
             ("voice_transcription_jobs", "raw_transcript")
         } else {
@@ -265,7 +267,7 @@ pub mod fuzz_support {
         Ok((filters.len(), limit, offset))
     }
 
-    pub fn resolve_user(input: &ResolveUserInput) -> Result<(), rmcp::ErrorData> {
+    pub fn resolve_user(input: &ResolveUserInput) -> Result<(), crate::mcp::tools::ToolError> {
         validate_resolve_user(input)
     }
 }
