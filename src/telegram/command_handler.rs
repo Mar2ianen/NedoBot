@@ -97,6 +97,7 @@ pub async fn handle_command(
             | Command::BottomMsg(_)
             | Command::UserStats(_)
             | Command::UserStatus(_)
+            | Command::Me(_)
     );
     if is_stats_command && !managed_chat_allows(config, msg.chat.id.0, |chat| chat.stats) {
         return Ok(());
@@ -240,33 +241,96 @@ async fn send_command_reply_html_for_args(
 
 fn command_descriptions(config: &crate::config::Config, chat_id: i64) -> String {
     let descriptions = Command::descriptions().to_string();
-    #[cfg(not(feature = "manual-moderation"))]
-    let _ = config;
+    let hidden = hidden_help_commands(config, chat_id);
+    if hidden.is_empty() {
+        return descriptions;
+    }
+    descriptions
+        .lines()
+        .filter(|line| {
+            let command = line.split_whitespace().next().unwrap_or_default();
+            let command = command.split('@').next().unwrap_or(command);
+            !hidden.contains(&command)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Commands whose dispatch gate rejects this chat/instance, so `/help` must
+/// not advertise them. Mirrors the gates in the command handlers; visibility
+/// here never grants authorization.
+fn hidden_help_commands(config: &crate::config::Config, chat_id: i64) -> Vec<&'static str> {
+    let mut hidden = Vec::new();
+    // Help is only reachable in a managed chat or a private chat, so an
+    // unmanaged chat id here means private.
+    #[cfg(any(feature = "ask", feature = "voice"))]
+    let is_private = config.chat_by_id(chat_id).is_none();
+
+    if !config.chat_allows(chat_id, |chat| chat.stats) {
+        hidden.extend([
+            "/stats_day",
+            "/stats_week",
+            "/stats_month",
+            "/status",
+            "/topmsg",
+            "/topword",
+            "/topreact",
+            "/bottommsg",
+            "/userstats",
+            "/userstatus",
+            "/me",
+        ]);
+    }
+    #[cfg(feature = "ask")]
+    {
+        if !(config.ask_enabled && (is_private || config.chat_allows(chat_id, |chat| chat.ask))) {
+            hidden.extend(["/ask", "/forget"]);
+        }
+        if !config.chat_allows(chat_id, |chat| chat.ask) {
+            hidden.extend(["/chat_note", "/user_note"]);
+        }
+    }
+    #[cfg(feature = "voice")]
+    if !(config.voice.enabled
+        && ((is_private && config.community.voice.private_enabled)
+            || config.chat_allows(chat_id, |chat| chat.voice)))
+    {
+        hidden.push("/transcribe");
+    }
+    #[cfg(feature = "auto-comment")]
+    if !config.community.first_comment.enabled {
+        hidden.push("/format_test");
+    }
+    #[cfg(feature = "moderation")]
+    {
+        if !config.chat_allows(chat_id, |chat| chat.reports) {
+            hidden.push("/report");
+        }
+        if !(config.community.moderation.enabled
+            && config.chat_allows(chat_id, |chat| chat.moderation))
+        {
+            hidden.push("/notspam");
+        }
+        if !config.community.moderation.qr_evidence_enabled {
+            hidden.push("/qr");
+        }
+    }
     #[cfg(feature = "manual-moderation")]
     if !config.manual_moderation_enabled_for_chat(chat_id) {
-        return descriptions
-            .lines()
-            .filter(|line| {
-                ![
-                    "/mute",
-                    "/ban",
-                    "/warn",
-                    "/unmute",
-                    "/unban",
-                    "/unwarn",
-                    "/warns",
-                    "/modlog",
-                    "/undo",
-                    "/channelops",
-                ]
-                .iter()
-                .any(|command| line.trim_start().starts_with(command))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        hidden.extend([
+            "/mute",
+            "/ban",
+            "/warn",
+            "/unmute",
+            "/unban",
+            "/unwarn",
+            "/warns",
+            "/modlog",
+            "/undo",
+            "/channelops",
+        ]);
     }
-    let _ = chat_id;
-    descriptions
+    hidden
 }
 
 #[cfg(feature = "manual-moderation")]
@@ -1602,6 +1666,115 @@ mod tests {
             assert_eq!(args.target.as_deref(), expected_target, "input: {input}");
             assert_eq!(args.render, expected_render, "input: {input}");
         }
+    }
+
+    fn help_command_tokens(config: &crate::config::Config, chat_id: i64) -> Vec<String> {
+        command_descriptions(config, chat_id)
+            .lines()
+            .filter_map(|line| {
+                line.split_whitespace()
+                    .next()
+                    .map(|token| token.split('@').next().unwrap_or(token).to_string())
+            })
+            .collect()
+    }
+
+    fn stats_only_config() -> crate::config::Config {
+        let mut config = crate::config::test_config();
+        let chat = config
+            .community
+            .chats
+            .get_mut("main")
+            .expect("test community must define main chat");
+        chat.ask = false;
+        chat.voice = false;
+        chat.reports = false;
+        chat.moderation = false;
+        chat.manual_moderation = false;
+        config.ask_enabled = false;
+        config.voice.enabled = false;
+        config.community.first_comment.enabled = false;
+        config.community.manual_moderation.enabled = false;
+        config.community.moderation.qr_evidence_enabled = false;
+        config
+    }
+
+    #[test]
+    fn help_for_stats_only_chat_lists_only_available_commands() {
+        let config = stats_only_config();
+        let tokens = help_command_tokens(&config, -1002);
+        for expected in ["/help", "/me", "/userstats", "/stats_day", "/topmsg"] {
+            assert!(tokens.iter().any(|token| token == expected), "{expected}");
+        }
+        for unexpected in [
+            "/ask",
+            "/forget",
+            "/chat_note",
+            "/user_note",
+            "/transcribe",
+            "/format_test",
+            "/report",
+            "/notspam",
+            "/qr",
+            "/mute",
+            "/ban",
+            "/warn",
+        ] {
+            assert!(
+                !tokens.iter().any(|token| token == unexpected),
+                "{unexpected} must be hidden from a stats-only chat help"
+            );
+        }
+    }
+
+    #[test]
+    fn help_hides_stats_commands_when_chat_stats_disabled() {
+        let mut config = stats_only_config();
+        config
+            .community
+            .chats
+            .get_mut("main")
+            .expect("test community must define main chat")
+            .stats = false;
+        let tokens = help_command_tokens(&config, -1002);
+        assert!(tokens.iter().any(|token| token == "/help"));
+        for unexpected in ["/me", "/userstats", "/stats_day"] {
+            assert!(
+                !tokens.iter().any(|token| token == unexpected),
+                "{unexpected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "ask")]
+    #[test]
+    fn help_lists_ask_commands_when_ask_enabled_for_chat() {
+        let mut config = stats_only_config();
+        config.ask_enabled = true;
+        config
+            .community
+            .chats
+            .get_mut("main")
+            .expect("test community must define main chat")
+            .ask = true;
+        let tokens = help_command_tokens(&config, -1002);
+        assert!(tokens.iter().any(|token| token == "/ask"));
+        assert!(tokens.iter().any(|token| token == "/chat_note"));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn help_lists_transcribe_when_voice_enabled_for_chat() {
+        let mut config = stats_only_config();
+        config.voice.enabled = true;
+        config
+            .community
+            .chats
+            .get_mut("main")
+            .expect("test community must define main chat")
+            .voice = true;
+        let tokens = help_command_tokens(&config, -1002);
+        assert!(tokens.iter().any(|token| token == "/transcribe"));
     }
 
     #[test]
