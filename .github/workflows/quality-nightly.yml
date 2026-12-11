@@ -49,7 +49,9 @@ jobs:
           cargo install cargo-fuzz --version 0.13.2 --locked
           cargo +nightly fuzz run stored_message -- -max_total_time=30 -max_len=65536 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run qr_image -- -max_total_time=30 -max_len=262144 -rss_limit_mb=2048 -timeout=10
-          cargo +nightly fuzz run url_parse -- -max_total_time=30 -max_len=16384 -rss_limit_mb=2048 -timeout=10
+          mkdir -p target/fuzz-inputs/url_parse
+          cp -a fuzz/seeds/url_parse/. target/fuzz-inputs/url_parse/
+          cargo +nightly fuzz run url_parse target/fuzz-inputs/url_parse -- -max_total_time=30 -max_len=16384 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run emoji_analysis -- -max_total_time=30 -max_len=1048576 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run mcp_jsonrpc -- -max_total_time=30 -max_len=131072 -rss_limit_mb=2048 -timeout=10
           cargo +nightly fuzz run mcp_tool_args -- -max_total_time=30 -max_len=65537 -rss_limit_mb=2048 -timeout=10
