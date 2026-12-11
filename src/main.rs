@@ -6,40 +6,14 @@ use tg_ai_bot_teloxide::{config, db, features, llm, state, telegram};
 use config::Config;
 use db::telegram::refresh_known_member_snapshots;
 use db::{build_pool, migrate};
-use features::chat_retrieval::process_next_embedding_batch;
-#[cfg(feature = "auto-comment")]
-use features::first_comment::pipeline::process_next_post_comment_job;
-#[cfg(feature = "moderation")]
-use features::jobs::policy::EXTERNAL_ANALYSIS_POLL;
-#[cfg(feature = "voice")]
-use features::jobs::policy::VOICE_TRANSCRIPTION_POLL;
-use features::jobs::policy::{POST_HISTORY_POLL, WorkerPollPolicy};
-#[cfg(feature = "spam-sync")]
-use features::jobs::worker::run_fixed_delay_worker;
-#[cfg(feature = "ask")]
-use features::jobs::worker::run_interval_worker;
-use features::jobs::worker::{
-    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
-};
-use features::memory::service::process_next_history_entry;
-#[cfg(feature = "moderation")]
-use features::new_user_audit::service::process_next_new_user_audit_job;
-#[cfg(feature = "moderation")]
-use features::reports;
+use features::jobs::worker::WorkerSupervisor;
 #[cfg(feature = "spam-sync")]
 use features::spam_reputation::SpamReputationStore;
 #[cfg(feature = "moderation")]
-use features::spam_review::{process_next_review_delivery, review_delivery_enabled};
-use features::spammer_avatar_embeddings::{
-    enqueue_existing_spammer_avatars, process_next_spammer_avatar_embedding,
-    worker_error_seconds as spammer_avatar_worker_error_seconds,
-    worker_idle_seconds as spammer_avatar_worker_idle_seconds,
-};
+use features::spam_review::review_delivery_enabled;
 #[cfg(feature = "moderation")]
 use features::user_profiles::enrichment::spawn_profile_refresh_intent_reconciler;
 use features::user_profiles::enrichment::spawn_profile_refresh_workers;
-#[cfg(feature = "voice")]
-use features::voice::pipeline::process_next_voice_job;
 use llm::genai_transport::GenAiTransport;
 use state::AppState;
 use telegram::command_handler::handle_command;
@@ -142,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
             .as_deref()
             .expect("enabled spam reputation config was validated");
         let store = SpamReputationStore::connect(path).await?;
-        let chat_ids = community_reputation_chat_ids(&config);
+        let chat_ids = features::spam_reputation::reputation_chat_ids(&config);
         match store
             .synchronize_instance(&pool, &config.community.instance.id, &chat_ids)
             .await
@@ -176,14 +150,22 @@ async fn main() -> anyhow::Result<()> {
         None => state,
     };
     #[cfg(feature = "ask")]
-    spawn_ask_memory_expiry_worker(&mut workers, state.pool.clone());
+    features::ask::conversation_memory::spawn_memory_expiry_worker(
+        &mut workers,
+        state.pool.clone(),
+    );
     #[cfg(feature = "spam-sync")]
     let state = match spam_reputation_store {
         Some(store) => state.with_spam_reputation(store),
         None => state,
     };
     #[cfg(feature = "spam-sync")]
-    spawn_spam_reputation_worker(&mut workers, state.clone());
+    features::spam_reputation::spawn_sync_worker(
+        &mut workers,
+        state.spam_reputation.clone(),
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    );
     #[cfg(feature = "moderation")]
     if state.config.community.moderation.qr_evidence_enabled {
         features::qr_url::spawn_worker(&mut workers, bot.inner().clone(), state.clone());
@@ -212,22 +194,42 @@ async fn main() -> anyhow::Result<()> {
             state.url_feed_snapshot.clone(),
         );
     }
-    spawn_spammer_avatar_embedding_worker(&mut workers, bot.inner().clone(), state.clone());
+    features::spammer_avatar_embeddings::spawn_worker(
+        &mut workers,
+        bot.inner().clone(),
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    );
     #[cfg(feature = "moderation")]
     if state.config.new_user_audit_enabled {
-        spawn_new_user_audit_worker(&mut workers, bot.inner().clone(), state.clone());
+        features::new_user_audit::service::spawn_worker(
+            &mut workers,
+            bot.inner().clone(),
+            state.pool.clone(),
+            Arc::clone(&state.config),
+        );
     }
     #[cfg(feature = "moderation")]
     if state.config.community.moderation.captcha_enabled
         && !state.config.community.moderation.captcha_dry_run
     {
-        spawn_risk_captcha_worker(&mut workers, bot.inner().clone(), state.clone());
+        features::risk_captcha::spawn_worker(
+            &mut workers,
+            bot.inner().clone(),
+            state.pool.clone(),
+            Arc::clone(&state.config),
+        );
     }
     #[cfg(feature = "moderation")]
     if state.config.new_user_audit_enabled
         || review_delivery_enabled(&state.config.community.moderation)
     {
-        spawn_spam_review_delivery_worker(&mut workers, bot.inner().clone(), state.clone());
+        features::spam_review::spawn_delivery_worker(
+            &mut workers,
+            bot.inner().clone(),
+            state.pool.clone(),
+            Arc::clone(&state.config),
+        );
     }
     #[cfg(feature = "moderation")]
     if state
@@ -237,16 +239,28 @@ async fn main() -> anyhow::Result<()> {
         .values()
         .any(|chat| chat.reports)
     {
-        spawn_report_delivery_worker(&mut workers, bot.inner().clone(), state.clone());
+        features::reports::spawn_delivery_worker(
+            &mut workers,
+            bot.inner().clone(),
+            state.pool.clone(),
+        );
     }
     #[cfg(feature = "auto-comment")]
     if state.config.community.first_comment.enabled {
-        spawn_post_comment_worker(&mut workers, bot.clone(), state.clone());
+        features::first_comment::pipeline::spawn_worker(&mut workers, bot.clone(), state.clone());
     }
-    spawn_post_history_worker(&mut workers, state.clone());
-    spawn_chat_retrieval_embedding_worker(&mut workers, state.clone());
+    features::memory::service::spawn_post_history_worker(
+        &mut workers,
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    );
+    features::chat_retrieval::spawn_embedding_worker(
+        &mut workers,
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    );
     #[cfg(feature = "voice")]
-    spawn_voice_transcription_worker(&mut workers, bot.clone(), state.clone());
+    features::voice::pipeline::spawn_transcription_worker(&mut workers, bot.clone(), state.clone());
 
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
@@ -273,294 +287,6 @@ async fn main() -> anyhow::Result<()> {
     workers.supervise_until(dispatcher.dispatch()).await?;
 
     Ok(())
-}
-
-#[cfg(feature = "ask")]
-fn spawn_ask_memory_expiry_worker(supervisor: &mut WorkerSupervisor, pool: sqlx::PgPool) {
-    supervisor.spawn(WorkerId::AskMemoryExpiry, move |shutdown| async move {
-        run_interval_worker(
-            WorkerId::AskMemoryExpiry,
-            shutdown,
-            std::time::Duration::from_secs(60 * 60),
-            false,
-            false,
-            || async {
-                match features::ask::conversation_memory::purge_expired(&pool).await {
-                    Ok(deleted) if deleted > 0 => {
-                        tracing::info!(deleted, "purged expired /ask conversation memory turns");
-                        None
-                    }
-                    Ok(_) => None,
-                    Err(_) => Some("database_operation_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "spam-sync")]
-fn community_reputation_chat_ids(config: &Config) -> Vec<i64> {
-    config
-        .community
-        .chats
-        .values()
-        .map(|chat| chat.id)
-        .collect()
-}
-
-#[cfg(feature = "spam-sync")]
-fn spawn_spam_reputation_worker(supervisor: &mut WorkerSupervisor, state: AppState) {
-    let Some(store) = state.spam_reputation.clone() else {
-        return;
-    };
-    let chat_ids = community_reputation_chat_ids(&state.config);
-    let instance_id = state.config.community.instance.id.clone();
-    supervisor.spawn(WorkerId::SpamReputationSync, move |shutdown| async move {
-        run_fixed_delay_worker(
-            WorkerId::SpamReputationSync,
-            shutdown,
-            std::time::Duration::from_secs(30),
-            || async {
-                match store
-                    .synchronize_instance(&state.pool, &instance_id, &chat_ids)
-                    .await
-                {
-                    Ok(summary) => {
-                        tracing::debug!(
-                            spammer_count = summary.spammer_count,
-                            source_decision_count = summary.source_decision_count,
-                            "shared spam reputation synchronized"
-                        );
-                        None
-                    }
-                    Err(_) => Some("synchronization_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "auto-comment")]
-fn spawn_post_comment_worker(
-    supervisor: &mut WorkerSupervisor,
-    bot: teloxide::adaptors::DefaultParseMode<Bot>,
-    state: AppState,
-) {
-    supervisor.spawn(WorkerId::FirstComment, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::FirstComment, WorkerPollPolicy::new(2, 2)),
-            shutdown,
-            || async {
-                match process_next_post_comment_job(&bot, &state).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-fn spawn_post_history_worker(supervisor: &mut WorkerSupervisor, state: AppState) {
-    if !state.config.rag_enabled {
-        return;
-    }
-    supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
-            shutdown,
-            || async {
-                match process_next_history_entry(&state.pool, &state.config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-fn spawn_chat_retrieval_embedding_worker(supervisor: &mut WorkerSupervisor, state: AppState) {
-    if !state.config.chat_retrieval_embeddings_enabled {
-        return;
-    }
-    let poll = state.config.chat_retrieval_embedding_poll_sec;
-    supervisor.spawn(
-        WorkerId::ChatRetrievalEmbedding,
-        move |shutdown| async move {
-            run_poll_worker(
-                WorkerSpec::new(
-                    WorkerId::ChatRetrievalEmbedding,
-                    WorkerPollPolicy::new(poll, poll),
-                ),
-                shutdown,
-                || async {
-                    match process_next_embedding_batch(&state.pool, &state.config).await {
-                        Ok(true) => PollOutcome::Processed,
-                        Ok(false) => PollOutcome::Idle,
-                        Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                    }
-                },
-            )
-            .await;
-        },
-    );
-}
-
-fn spawn_spammer_avatar_embedding_worker(
-    supervisor: &mut WorkerSupervisor,
-    bot: Bot,
-    state: AppState,
-) {
-    if !state.config.avatar_embeddings_enabled {
-        return;
-    }
-    supervisor.spawn(
-        WorkerId::SpammerAvatarEmbedding,
-        move |shutdown| async move {
-            match enqueue_existing_spammer_avatars(&state.pool).await {
-                Ok(queued) => {
-                    tracing::info!(queued, "queued confirmed spammer avatars for embedding")
-                }
-                Err(_) => tracing::warn!(
-                    error_kind = "enqueue_failed",
-                    "failed to queue existing confirmed spammer avatars"
-                ),
-            }
-            run_poll_worker(
-                WorkerSpec::new(
-                    WorkerId::SpammerAvatarEmbedding,
-                    WorkerPollPolicy::new(
-                        spammer_avatar_worker_idle_seconds(),
-                        spammer_avatar_worker_error_seconds(),
-                    ),
-                ),
-                shutdown,
-                || async {
-                    match process_next_spammer_avatar_embedding(&bot, &state.pool, &state.config)
-                        .await
-                    {
-                        Ok(true) => PollOutcome::Processed,
-                        Ok(false) => PollOutcome::Idle,
-                        Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                    }
-                },
-            )
-            .await;
-        },
-    );
-}
-
-#[cfg(feature = "voice")]
-fn spawn_voice_transcription_worker(
-    supervisor: &mut WorkerSupervisor,
-    bot: teloxide::adaptors::DefaultParseMode<Bot>,
-    state: AppState,
-) {
-    if !state.config.voice.enabled {
-        return;
-    }
-    supervisor.spawn(WorkerId::VoiceTranscription, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::VoiceTranscription, VOICE_TRANSCRIPTION_POLL),
-            shutdown,
-            || async {
-                match process_next_voice_job(&bot, &state).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "moderation")]
-fn spawn_new_user_audit_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState) {
-    supervisor.spawn(WorkerId::NewUserAudit, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::NewUserAudit, EXTERNAL_ANALYSIS_POLL),
-            shutdown,
-            || async {
-                match process_next_new_user_audit_job(&bot, &state.pool, &state.config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "moderation")]
-fn spawn_risk_captcha_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState) {
-    supervisor.spawn(WorkerId::RiskCaptchaLifecycle, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::RiskCaptchaLifecycle, EXTERNAL_ANALYSIS_POLL),
-            shutdown,
-            || async {
-                match features::risk_captcha::process_next_expired(&bot, &state.pool).await {
-                    Ok(true) => return PollOutcome::Processed,
-                    Err(_) => return PollOutcome::Failed("expiration_operation_failed"),
-                    Ok(false) => {}
-                }
-                match features::risk_captcha::process_next_setup(
-                    &bot,
-                    &state.pool,
-                    state.config.community.moderation.captcha_ttl_sec,
-                )
-                .await
-                {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("setup_operation_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "moderation")]
-fn spawn_spam_review_delivery_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState) {
-    supervisor.spawn(WorkerId::SpamReviewDelivery, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::SpamReviewDelivery, EXTERNAL_ANALYSIS_POLL),
-            shutdown,
-            || async {
-                match process_next_review_delivery(&bot, &state.pool, &state.config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("delivery_operation_failed"),
-                }
-            },
-        )
-        .await;
-    });
-}
-
-#[cfg(feature = "moderation")]
-fn spawn_report_delivery_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState) {
-    supervisor.spawn(WorkerId::ReportDelivery, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::ReportDelivery, EXTERNAL_ANALYSIS_POLL),
-            shutdown,
-            || async {
-                match reports::process_next_delivery(&bot, &state.pool).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("delivery_operation_failed"),
-                }
-            },
-        )
-        .await;
-    });
 }
 
 #[cfg(test)]

@@ -1726,6 +1726,40 @@ async fn decision_message_ids(
         .bind(c.chat_id).bind(c.user_id).bind(c.decision_job_id).bind(limit).fetch_all(pool).await?)
 }
 
+use crate::features::jobs::policy::EXTERNAL_ANALYSIS_POLL;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::prelude::Bot,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    supervisor.spawn(WorkerId::RiskCaptchaLifecycle, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::RiskCaptchaLifecycle, EXTERNAL_ANALYSIS_POLL),
+            shutdown,
+            || async {
+                match process_next_expired(&bot, &pool).await {
+                    Ok(true) => return PollOutcome::Processed,
+                    Err(_) => return PollOutcome::Failed("expiration_operation_failed"),
+                    Ok(false) => {}
+                }
+                match process_next_setup(&bot, &pool, config.community.moderation.captcha_ttl_sec)
+                    .await
+                {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("setup_operation_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

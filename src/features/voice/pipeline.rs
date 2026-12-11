@@ -679,6 +679,35 @@ async fn send_regular_transcript(
     }
 }
 
+use crate::features::jobs::policy::VOICE_TRANSCRIPTION_POLL;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_transcription_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+) {
+    if !state.config.voice.enabled {
+        return;
+    }
+    supervisor.spawn(WorkerId::VoiceTranscription, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::VoiceTranscription, VOICE_TRANSCRIPTION_POLL),
+            shutdown,
+            || async {
+                match process_next_voice_job(&bot, &state).await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
