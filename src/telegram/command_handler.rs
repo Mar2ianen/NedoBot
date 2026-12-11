@@ -270,11 +270,9 @@ fn hidden_help_commands(config: &crate::config::Config, chat_id: i64) -> Vec<&'s
     // unmanaged chat id here means private.
     let is_private = config.chat_by_id(chat_id).is_none();
 
-    // Diagnostics are owner tooling for private conversations, not part of
-    // the group-facing command surface.
-    if !is_private {
-        hidden.extend(["/db", "/emoji_ids"]);
-    }
+    // Pure diagnostics are never advertised; /help is identical in groups
+    // and private chats.
+    hidden.extend(["/db", "/emoji_ids"]);
     if !is_private && !config.chat_allows(chat_id, |chat| chat.stats) {
         hidden.extend([
             "/stats_day",
@@ -1779,17 +1777,17 @@ mod tests {
         // An unmanaged chat id is a private chat: statistics there read the
         // primary discussion chat scope, so they must stay listed.
         let tokens = help_command_tokens(&config, 5939287960);
-        for expected in [
-            "/me",
-            "/userstats",
-            "/stats_day",
-            "/topmsg",
+        for expected in ["/me", "/userstats", "/stats_day", "/topmsg"] {
+            assert!(tokens.iter().any(|token| token == expected), "{expected}");
+        }
+        for unexpected in [
+            "/ask",
+            "/transcribe",
+            "/format_test",
+            "/ban",
             "/db",
             "/emoji_ids",
         ] {
-            assert!(tokens.iter().any(|token| token == expected), "{expected}");
-        }
-        for unexpected in ["/ask", "/transcribe", "/format_test", "/ban"] {
             assert!(
                 !tokens.iter().any(|token| token == unexpected),
                 "{unexpected} must stay hidden in a stats-only private help"
