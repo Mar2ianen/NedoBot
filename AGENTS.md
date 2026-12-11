@@ -244,12 +244,19 @@ Test fixtures: для unit-тестов crate переиспользовать `
 
 ## Деплой
 
-VPS `vps-153`, Postgres в Podman `tg-ai-bot-postgres`. Два community-инстанса
+VPS `vps-153`, Postgres в Podman `tg-ai-bot-postgres`. Два основных community-инстанса
 одного release binary (default features): systemd `tg-ai-bot-teloxide`
 (НедоNews, БД `tg_ai_bot`, профиль `/etc/tg-ai-bot/llm_profiles.toml`) и
 `nedobot-pvo` (ПВО, БД `tg_ai_bot_pvo`, профиль
 `/etc/tg-ai-bot/pvo-llm_profiles.toml`); общий SQLite спам-репутации
 `/var/lib/nedobot/spam-reputation.sqlite` при разных `instance.id`.
+Третий stats-only инстанс `cursedchat` (чат `-1003779866710`): юниты
+`nedobot-cursedchat` (БД `tg_ai_bot_cursedchat`, профиль
+`/etc/tg-ai-bot/cursedchat-llm_profiles.toml`) и `nedobot-cursedchat-mcp`
+(публичный HTTP MCP на `127.0.0.1:8789`, путь `/mcp/cursedchat/v2`). Release
+workflow и `install_release_binaries.sh` пока жёстко покрывают только первые
+два инстанса и `nedonews-mcp`: бинарь `cursedchat` обновляется вручную из
+того же GH-артефакта до расширения workflow.
 Проверенные общие команды и ограничения деплоя описаны в `docs/TECHNICAL.md`;
 Machine-specific local workflow notes не являются частью репозитория и не должны добавляться в commit.
 
