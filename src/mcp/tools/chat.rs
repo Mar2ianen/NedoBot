@@ -10,7 +10,7 @@ use crate::features::chat_read_api::{
     types::{MessageMatch, MessageSearchRequest, MessageSort, RecentMessagesRequest},
 };
 
-use super::{invalid_arguments, read_error};
+use super::{internal_error, invalid_params};
 
 const DEFAULT_SEARCH_LIMIT: i64 = 10;
 const DEFAULT_RECENT_LIMIT: i64 = 20;
@@ -239,7 +239,7 @@ enum DateBoundary {
 fn parse_timestamp(
     value: Option<String>,
     boundary: DateBoundary,
-) -> Result<Option<DateTime<Utc>>, rmcp::ErrorData> {
+) -> Result<Option<DateTime<Utc>>, crate::mcp::tools::ToolError> {
     value
         .map(|value| parse_timestamp_value(&value, boundary))
         .transpose()
@@ -248,13 +248,13 @@ fn parse_timestamp(
 fn parse_timestamp_value(
     value: &str,
     boundary: DateBoundary,
-) -> Result<DateTime<Utc>, rmcp::ErrorData> {
+) -> Result<DateTime<Utc>, crate::mcp::tools::ToolError> {
     if let Ok(value) = DateTime::parse_from_rfc3339(value) {
         return Ok(value.with_timezone(&Utc));
     }
 
     let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|_| invalid_arguments("timestamps must be RFC 3339 or YYYY-MM-DD"))?;
+        .map_err(|_| invalid_params("timestamps must be RFC 3339 or YYYY-MM-DD"))?;
     let time = match boundary {
         DateBoundary::Start => chrono::NaiveTime::MIN,
         DateBoundary::End => chrono::NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999)
@@ -266,9 +266,11 @@ fn parse_timestamp_value(
     ))
 }
 
-fn search_request(input: SearchMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+fn search_request(
+    input: SearchMessagesInput,
+) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     if input.query.trim().is_empty() {
-        return Err(invalid_arguments("query must not be empty"));
+        return Err(invalid_params("query must not be empty"));
     }
     let offset = parse_offset(input.offset)?;
     Ok(MessageSearchRequest {
@@ -299,10 +301,10 @@ fn search_request(input: SearchMessagesInput) -> Result<MessageSearchRequest, rm
     })
 }
 
-fn parse_offset(value: Option<i64>) -> Result<i64, rmcp::ErrorData> {
+fn parse_offset(value: Option<i64>) -> Result<i64, crate::mcp::tools::ToolError> {
     let offset = value.unwrap_or(0);
     if !(0..=MAX_SEARCH_OFFSET).contains(&offset) {
-        return Err(invalid_arguments("offset must be between 0 and 10000"));
+        return Err(invalid_params("offset must be between 0 and 10000"));
     }
     Ok(offset)
 }
@@ -316,27 +318,29 @@ fn search_limit(value: Option<i64>) -> i64 {
 pub async fn search_messages(
     api: &ChatReadApi,
     input: SearchMessagesInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let page = api
         .search_messages(&search_request(input)?)
         .await
-        .map_err(|_| read_error("chat search failed"))?;
-    serde_json::to_value(page).map_err(|_| read_error("cannot encode chat result"))
+        .map_err(|_| internal_error("chat search failed"))?;
+    serde_json::to_value(page).map_err(|_| internal_error("cannot encode chat result"))
 }
 
 pub async fn count_messages(
     api: &ChatReadApi,
     input: CountMessagesInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let request = count_request(input)?;
     let count = api
         .count_messages(&request)
         .await
-        .map_err(|_| read_error("chat message count failed"))?;
+        .map_err(|_| internal_error("chat message count failed"))?;
     Ok(serde_json::json!({"count": count, "unit": "messages"}))
 }
 
-fn count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+fn count_request(
+    input: CountMessagesInput,
+) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     Ok(MessageSearchRequest {
         query: input.query.unwrap_or_default(),
         user_id: input.user_id,
@@ -365,10 +369,12 @@ fn count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp
     })
 }
 
-fn word_count_request(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+fn word_count_request(
+    input: CountMessagesInput,
+) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     let mut request = count_request(input)?;
     if request.query.trim().is_empty() {
-        return Err(invalid_arguments(
+        return Err(invalid_params(
             "query must contain the exact word or phrase",
         ));
     }
@@ -379,12 +385,12 @@ fn word_count_request(input: CountMessagesInput) -> Result<MessageSearchRequest,
 pub async fn count_word_occurrences(
     api: &ChatReadApi,
     input: CountMessagesInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let request = word_count_request(input)?;
     let (messages, occurrences) = api
         .count_word_occurrences(&request)
         .await
-        .map_err(|_| read_error("word occurrence count failed"))?;
+        .map_err(|_| internal_error("word occurrence count failed"))?;
     Ok(
         serde_json::json!({"count": occurrences, "matching_messages": messages, "unit": "word_occurrences"}),
     )
@@ -393,7 +399,7 @@ pub async fn count_word_occurrences(
 pub async fn search_messages_batch(
     api: &ChatReadApi,
     input: SearchMessagesBatchInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let plan = batch_search_plan(input)?;
     let mut results = Vec::new();
     for query in plan.queries {
@@ -425,7 +431,7 @@ pub async fn search_messages_batch(
                 include_forwards: plan.include_forwards,
             })
             .await
-            .map_err(|_| read_error("chat batch search failed"))?;
+            .map_err(|_| internal_error("chat batch search failed"))?;
         results.push(BatchSearchResult {
             query,
             total_count: messages.total_count,
@@ -433,7 +439,7 @@ pub async fn search_messages_batch(
             next_offset: messages.next_offset,
             scan_limit_reached: messages.scan_limit_reached,
             messages: serde_json::to_value(messages.messages)
-                .map_err(|_| read_error("cannot encode chat result"))?,
+                .map_err(|_| internal_error("cannot encode chat result"))?,
         });
     }
     Ok(serde_json::json!({"results": results}))
@@ -465,7 +471,9 @@ struct BatchSearchPlan {
     include_forwards: bool,
 }
 
-fn batch_search_plan(input: SearchMessagesBatchInput) -> Result<BatchSearchPlan, rmcp::ErrorData> {
+fn batch_search_plan(
+    input: SearchMessagesBatchInput,
+) -> Result<BatchSearchPlan, crate::mcp::tools::ToolError> {
     Ok(BatchSearchPlan {
         queries: normalize_batch_queries(input.queries)?,
         user_id: input.user_id,
@@ -493,25 +501,27 @@ fn batch_search_plan(input: SearchMessagesBatchInput) -> Result<BatchSearchPlan,
     })
 }
 
-fn normalize_batch_queries(queries: Vec<String>) -> Result<Vec<String>, rmcp::ErrorData> {
+fn normalize_batch_queries(
+    queries: Vec<String>,
+) -> Result<Vec<String>, crate::mcp::tools::ToolError> {
     if queries.is_empty() {
-        return Err(invalid_arguments("queries must not be empty"));
+        return Err(invalid_params("queries must not be empty"));
     }
     if queries.len() > MAX_BATCH_QUERIES {
-        return Err(invalid_arguments("queries must contain at most six items"));
+        return Err(invalid_params("queries must contain at most six items"));
     }
 
     let mut normalized = Vec::with_capacity(queries.len());
     for query in queries {
         let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
         if query.is_empty() {
-            return Err(invalid_arguments("queries must not contain empty items"));
+            return Err(invalid_params("queries must not contain empty items"));
         }
         if normalized
             .iter()
             .any(|existing: &String| existing.to_lowercase() == query.to_lowercase())
         {
-            return Err(invalid_arguments("queries must not contain duplicates"));
+            return Err(invalid_params("queries must not contain duplicates"));
         }
         normalized.push(query);
     }
@@ -527,12 +537,12 @@ fn batch_search_limit(value: Option<i64>) -> i64 {
 pub async fn recent_messages(
     api: &ChatReadApi,
     input: RecentMessagesInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let request = recent_request(input)?;
     let messages = api
         .recent_messages(&request)
         .await
-        .map_err(|_| read_error("recent message lookup failed"))?;
+        .map_err(|_| internal_error("recent message lookup failed"))?;
     messages_output("messages", messages)
 }
 
@@ -542,7 +552,9 @@ fn recent_limit(value: Option<i64>) -> i64 {
         .clamp(1, MAX_RESULT_LIMIT)
 }
 
-fn recent_request(input: RecentMessagesInput) -> Result<RecentMessagesRequest, rmcp::ErrorData> {
+fn recent_request(
+    input: RecentMessagesInput,
+) -> Result<RecentMessagesRequest, crate::mcp::tools::ToolError> {
     Ok(RecentMessagesRequest {
         user_id: input.user_id,
         date_from: parse_timestamp(input.date_from, DateBoundary::Start)?,
@@ -567,16 +579,18 @@ fn recent_request(input: RecentMessagesInput) -> Result<RecentMessagesRequest, r
     })
 }
 
-fn rich_message_page(input: &GetMessageInput) -> Result<(usize, usize), rmcp::ErrorData> {
+fn rich_message_page(
+    input: &GetMessageInput,
+) -> Result<(usize, usize), crate::mcp::tools::ToolError> {
     let offset = input.rich_message_offset.unwrap_or(0);
     let limit = input.rich_message_limit.unwrap_or(MAX_RICH_MESSAGE_LIMIT);
     if !(0..=1_000_000).contains(&offset) {
-        return Err(invalid_arguments(
+        return Err(invalid_params(
             "rich_message_offset must be between 0 and 1000000",
         ));
     }
     if !(1..=MAX_RICH_MESSAGE_LIMIT).contains(&limit) {
-        return Err(invalid_arguments(format!(
+        return Err(invalid_params(format!(
             "rich_message_limit must be between 1 and {MAX_RICH_MESSAGE_LIMIT}"
         )));
     }
@@ -586,7 +600,7 @@ fn rich_message_page(input: &GetMessageInput) -> Result<(usize, usize), rmcp::Er
 pub async fn get_message(
     api: &ChatReadApi,
     input: GetMessageInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let (offset, limit) = rich_message_page(&input)?;
     let messages = context_messages(api, input.message_id, 0, 0).await?;
     let mut message = messages
@@ -601,7 +615,7 @@ pub async fn get_message(
     let rich_message = if message.is_some() {
         api.rich_message_projection(input.message_id, offset, limit)
             .await
-            .map_err(|_| read_error("RichMessage lookup failed"))?
+            .map_err(|_| internal_error("RichMessage lookup failed"))?
     } else {
         None
     };
@@ -613,7 +627,7 @@ pub async fn get_message(
 pub async fn message_context(
     api: &ChatReadApi,
     input: MessageContextInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let context = context_messages(
         api,
         input.message_id,
@@ -629,22 +643,22 @@ async fn context_messages(
     message_id: i32,
     before: i64,
     after: i64,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let messages = api
         .message_context(message_id, before, after)
         .await
-        .map_err(|_| read_error("message context lookup failed"))?;
-    serde_json::to_value(messages).map_err(|_| read_error("cannot encode chat result"))
+        .map_err(|_| internal_error("message context lookup failed"))?;
+    serde_json::to_value(messages).map_err(|_| internal_error("cannot encode chat result"))
 }
 
 pub async fn reply_thread(
     api: &ChatReadApi,
     input: MessageIdInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let messages = api
         .reply_thread(input.message_id)
         .await
-        .map_err(|_| read_error("reply thread lookup failed"))?;
+        .map_err(|_| internal_error("reply thread lookup failed"))?;
     Ok(serde_json::json!({
         "root_message_id": input.message_id,
         "thread": messages,
@@ -654,12 +668,12 @@ pub async fn reply_thread(
 pub async fn user_interactions(
     api: &ChatReadApi,
     input: UserInteractionsInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let limit = interaction_limit(input.first_user_id, input.second_user_id, input.limit)?;
     let interactions = api
         .user_interactions(input.first_user_id, input.second_user_id, limit)
         .await
-        .map_err(|_| read_error("user interaction lookup failed"))?;
+        .map_err(|_| internal_error("user interaction lookup failed"))?;
     messages_output("interactions", interactions)
 }
 
@@ -667,9 +681,9 @@ fn interaction_limit(
     first_user_id: i64,
     second_user_id: i64,
     limit: Option<i64>,
-) -> Result<i64, rmcp::ErrorData> {
+) -> Result<i64, crate::mcp::tools::ToolError> {
     if first_user_id == second_user_id {
-        return Err(invalid_arguments("users must be different"));
+        return Err(invalid_params("users must be different"));
     }
     Ok(recent_limit(limit))
 }
@@ -677,20 +691,20 @@ fn interaction_limit(
 fn messages_output(
     field: &'static str,
     values: impl serde::Serialize,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let values =
-        serde_json::to_value(values).map_err(|_| read_error("cannot encode chat result"))?;
+        serde_json::to_value(values).map_err(|_| internal_error("cannot encode chat result"))?;
     Ok(serde_json::json!({field: values}))
 }
 
 pub async fn user_profile(
     api: &ChatReadApi,
     input: UserProfileInput,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
+) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
     let profile = api
         .user_profile(input.telegram_user_id)
         .await
-        .map_err(|_| read_error("user profile lookup failed"))?;
+        .map_err(|_| internal_error("user profile lookup failed"))?;
     Ok(serde_json::json!({"found": profile.is_some(), "profile": profile}))
 }
 
@@ -698,28 +712,40 @@ pub async fn user_profile(
 pub mod fuzz_support {
     use super::*;
 
-    pub fn search(input: SearchMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+    pub fn search(
+        input: SearchMessagesInput,
+    ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
         search_request(input)
     }
 
-    pub fn count(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+    pub fn count(
+        input: CountMessagesInput,
+    ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
         count_request(input)
     }
 
-    pub fn word_count(input: CountMessagesInput) -> Result<MessageSearchRequest, rmcp::ErrorData> {
+    pub fn word_count(
+        input: CountMessagesInput,
+    ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
         word_count_request(input)
     }
 
-    pub fn recent(input: RecentMessagesInput) -> Result<RecentMessagesRequest, rmcp::ErrorData> {
+    pub fn recent(
+        input: RecentMessagesInput,
+    ) -> Result<RecentMessagesRequest, crate::mcp::tools::ToolError> {
         recent_request(input)
     }
 
-    pub fn batch(input: SearchMessagesBatchInput) -> Result<(usize, i64, i64), rmcp::ErrorData> {
+    pub fn batch(
+        input: SearchMessagesBatchInput,
+    ) -> Result<(usize, i64, i64), crate::mcp::tools::ToolError> {
         let plan = batch_search_plan(input)?;
         Ok((plan.queries.len(), plan.limit, plan.offset))
     }
 
-    pub fn rich_page(input: &GetMessageInput) -> Result<(usize, usize), rmcp::ErrorData> {
+    pub fn rich_page(
+        input: &GetMessageInput,
+    ) -> Result<(usize, usize), crate::mcp::tools::ToolError> {
         rich_message_page(input)
     }
 
@@ -734,7 +760,9 @@ pub mod fuzz_support {
         )
     }
 
-    pub fn interactions(input: &UserInteractionsInput) -> Result<i64, rmcp::ErrorData> {
+    pub fn interactions(
+        input: &UserInteractionsInput,
+    ) -> Result<i64, crate::mcp::tools::ToolError> {
         interaction_limit(input.first_user_id, input.second_user_id, input.limit)
     }
 }
@@ -795,7 +823,7 @@ mod tests {
             .map(|index| format!("query-{index}"))
             .collect::<Vec<_>>();
         let error = normalize_batch_queries(queries).unwrap_err();
-        assert_eq!(error.message, "queries must contain at most six items");
+        assert_eq!(error.message(), "queries must contain at most six items");
     }
 
     #[test]
@@ -830,7 +858,7 @@ mod tests {
             assert_eq!(interaction_limit(1, 2, Some(input)).unwrap(), expected);
         }
         assert_eq!(
-            interaction_limit(42, 42, Some(1)).unwrap_err().message,
+            interaction_limit(42, 42, Some(1)).unwrap_err().message(),
             "users must be different"
         );
     }
@@ -857,7 +885,7 @@ mod tests {
             (0, MAX_RICH_MESSAGE_LIMIT + 1),
         ] {
             assert_eq!(
-                rich_message_page(&page(offset, limit)).unwrap_err().code,
+                rich_message_page(&page(offset, limit)).unwrap_err().code(),
                 rmcp::model::ErrorCode::INVALID_PARAMS
             );
         }
@@ -872,13 +900,13 @@ mod tests {
         assert_eq!(
             normalize_batch_queries(vec![" ".into()])
                 .unwrap_err()
-                .message,
+                .message(),
             "queries must not contain empty items"
         );
         assert_eq!(
             normalize_batch_queries(vec!["один запрос".into(), " Один   Запрос ".into()])
                 .unwrap_err()
-                .message,
+                .message(),
             "queries must not contain duplicates"
         );
     }
@@ -912,7 +940,7 @@ mod tests {
             include_forwards: false,
         })
         .unwrap_err();
-        assert_eq!(error.message, "query must not be empty");
+        assert_eq!(error.message(), "query must not be empty");
     }
 
     #[test]
@@ -933,7 +961,7 @@ mod tests {
         assert_eq!(
             parse_timestamp_value("25.03.2026", DateBoundary::Start)
                 .unwrap_err()
-                .message,
+                .message(),
             "timestamps must be RFC 3339 or YYYY-MM-DD"
         );
     }
@@ -975,7 +1003,7 @@ mod tests {
     #[test]
     fn search_offset_is_bounded() {
         let error = parse_offset(Some(-1)).unwrap_err();
-        assert_eq!(error.message, "offset must be between 0 and 10000");
+        assert_eq!(error.message(), "offset must be between 0 and 10000");
         assert!(parse_offset(Some(MAX_SEARCH_OFFSET)).is_ok());
         assert!(parse_offset(Some(MAX_SEARCH_OFFSET + 1)).is_err());
     }

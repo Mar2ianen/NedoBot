@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use genai::chat::Tool as GenAiTool;
@@ -70,12 +71,23 @@ pub struct McpToolResult {
     pub agent_preview: String,
 }
 
-/// RMCP client for the scoped chat read-model child process.
+/// Tool source behind the Ask MCP facade: the legacy stdio child process
+/// or canonical in-process tools. Both expose the same catalog,
+/// allowlist, timeouts and result preview contract to the agent;
+/// in-process tool errors surface the `ToolError` message (without the
+/// RMCP error code the stdio path would carry).
 ///
 /// `TokioChildProcess` owns child cleanup: closing or dropping the running
 /// service closes the transport and kills an unresponsive child process.
+/// The in-process source has no process to close (shared app lifecycle).
+enum ToolSource {
+    Stdio(RunningService<RoleClient, ()>),
+    InProcess(Arc<crate::mcp::tools::ChatTools>),
+}
+
+/// RMCP client facade for the scoped chat read-model.
 pub struct McpClient {
-    service: RunningService<RoleClient, ()>,
+    source: ToolSource,
     tool_names: HashSet<String>,
     genai_tools: Vec<GenAiTool>,
     wire_to_canonical: HashMap<String, String>,
@@ -168,11 +180,51 @@ impl McpClient {
         );
 
         Ok(Self {
-            service,
+            source: ToolSource::Stdio(service),
             tool_names: catalog.tool_names,
             genai_tools: catalog.genai_tools,
             wire_to_canonical: catalog.wire_to_canonical,
             timeout: timeout_duration,
+            subtitle_timeout: Duration::from_secs(
+                config
+                    .youtube_subtitles_timeout_sec
+                    .saturating_mul(config.youtube_subtitles_max_videos as u64)
+                    .saturating_add(5),
+            ),
+        })
+    }
+
+    /// Build an in-process client from the advertised RMCP tool list of
+    /// the canonical server and the shared canonical tools. Applies the
+    /// exact catalog policy of the stdio path (youtube retain, local
+    /// collisions, allowlist, required tools, 24k catalog budget) and
+    /// the same per-call timeouts derived from `config`.
+    pub fn in_process(
+        mut advertised_tools: Vec<Tool>,
+        chat_tools: Arc<crate::mcp::tools::ChatTools>,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        if !config.youtube_subtitles_enabled {
+            advertised_tools.retain(|tool| tool.name != "youtube.get_subtitles");
+        }
+        reject_local_tool_collisions(&advertised_tools)?;
+        let catalog = format_tool_catalog(&advertised_tools)?;
+        ensure_required_ask_tools(&catalog)?;
+        anyhow::ensure!(
+            !catalog.tool_names.is_empty(),
+            "chat DB MCP did not advertise an ASK-policy tool"
+        );
+        anyhow::ensure!(
+            !catalog.tool_names.contains("youtube.get_subtitles")
+                || chat_tools.youtube_subtitles.is_some(),
+            "in-process youtube.get_subtitles advertised without a subtitles service"
+        );
+        Ok(Self {
+            source: ToolSource::InProcess(chat_tools),
+            tool_names: catalog.tool_names,
+            genai_tools: catalog.genai_tools,
+            wire_to_canonical: catalog.wire_to_canonical,
+            timeout: Duration::from_secs(config.ask_db_mcp_timeout_sec),
             subtitle_timeout: Duration::from_secs(
                 config
                     .youtube_subtitles_timeout_sec
@@ -198,9 +250,14 @@ impl McpClient {
         self.wire_to_canonical.get(wire_name).map(String::as_str)
     }
 
-    pub async fn shutdown(mut self) {
-        if let Err(err) = self.service.close_with_timeout(self.timeout).await {
-            tracing::warn!(%err, "failed to close chat DB MCP client");
+    pub async fn shutdown(self) {
+        match self.source {
+            ToolSource::Stdio(mut service) => {
+                if let Err(err) = service.close_with_timeout(self.timeout).await {
+                    tracing::warn!(%err, "failed to close chat DB MCP client");
+                }
+            }
+            ToolSource::InProcess(_) => {}
         }
     }
 
@@ -220,21 +277,42 @@ impl McpClient {
             .as_object()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("MCP tool arguments must be an object"))?;
-        let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
         let call_timeout = if tool == "youtube.get_subtitles" {
             self.subtitle_timeout
         } else {
             self.timeout
         };
-        let result = timeout(call_timeout, self.service.call_tool(request))
-            .await
-            .map_err(|_| {
-                AskFailureTag::wrap(
-                    AskFailureKind::Timeout,
-                    anyhow::anyhow!("chat DB MCP tool call timed out"),
+        match &self.source {
+            ToolSource::Stdio(service) => {
+                let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+                let result = timeout(call_timeout, service.call_tool(request))
+                    .await
+                    .map_err(|_| {
+                        AskFailureTag::wrap(
+                            AskFailureKind::Timeout,
+                            anyhow::anyhow!("chat DB MCP tool call timed out"),
+                        )
+                    })??;
+                parse_tool_result(result)
+            }
+            ToolSource::InProcess(chat_tools) => {
+                let result = timeout(
+                    call_timeout,
+                    chat_tools.call(tool, &Value::Object(arguments)),
                 )
-            })??;
-        parse_tool_result(result)
+                .await
+                .map_err(|_| {
+                    AskFailureTag::wrap(
+                        AskFailureKind::Timeout,
+                        anyhow::anyhow!("chat DB MCP tool call timed out"),
+                    )
+                })?;
+                match result {
+                    Ok(value) => finish_value(value),
+                    Err(error) => Err(anyhow::anyhow!("{}", error.message())),
+                }
+            }
+        }
     }
 }
 
@@ -405,6 +483,10 @@ fn parse_tool_result(result: rmcp::model::CallToolResult) -> anyhow::Result<McpT
         anyhow::ensure!(!content.is_empty(), "chat DB MCP returned no text result");
         serde_json::from_str(&content).unwrap_or(Value::String(content))
     };
+    finish_value(value)
+}
+
+fn finish_value(value: Value) -> anyhow::Result<McpToolResult> {
     Ok(McpToolResult {
         agent_preview: structured_preview(&value, MAX_TOOL_RESULT_CHARS)?,
         value,
@@ -541,6 +623,114 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("collides"));
+    }
+
+    fn lazy_chat_tools() -> std::sync::Arc<crate::mcp::tools::ChatTools> {
+        use std::collections::BTreeMap;
+
+        use crate::features::chat_read_api::{
+            ChatReadApi,
+            catalog::{CatalogColumn, CatalogScope, CatalogTable, PublicCatalog},
+            types::ChatReadScope,
+        };
+        let catalog = PublicCatalog {
+            version: 1,
+            source_schema: "public".into(),
+            public_schema: "mcp_public".into(),
+            scope: CatalogScope {
+                instance_id: Some("nedonews".into()),
+                discussion_chat_id: -1001932061163,
+                source_channel_id: Some(-1001575496091),
+            },
+            runtime_scope: Some(
+                ChatReadScope::new("nedonews", -1001932061163, Some(-1001575496091)).unwrap(),
+            ),
+            tables: BTreeMap::from([(
+                "telegram_messages".into(),
+                CatalogTable {
+                    description: "Public chat messages".into(),
+                    primary_key: vec!["chat_id".into(), "message_id".into()],
+                    approximate_rows: Some(1),
+                    columns: BTreeMap::from([(
+                        "message_id".into(),
+                        CatalogColumn {
+                            pg_type: "integer".into(),
+                            nullable: false,
+                        },
+                    )]),
+                },
+            )]),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@localhost/unused")
+            .unwrap();
+        let api = ChatReadApi::new(
+            pool,
+            ChatReadScope {
+                instance_id: "nedonews".into(),
+                discussion_chat_id: -1001932061163,
+                source_channel_id: Some(-1001575496091),
+            },
+            catalog,
+        )
+        .unwrap();
+        std::sync::Arc::new(crate::mcp::tools::ChatTools::new(std::sync::Arc::new(api)))
+    }
+
+    #[tokio::test]
+    async fn in_process_client_applies_the_stdio_catalog_policy() {
+        let mut config = crate::config::test_config();
+        config.youtube_subtitles_enabled = false;
+        let tools = vec![
+            Tool::new("chat.search_messages", "search", serde_json::Map::new()),
+            Tool::new("chat.count_messages", "count", serde_json::Map::new()),
+            Tool::new("db.select", "select", serde_json::Map::new()),
+            Tool::new("youtube.get_subtitles", "subs", serde_json::Map::new()),
+        ];
+        let client = McpClient::in_process(tools, lazy_chat_tools(), &config).unwrap();
+        assert!(client.has_tool("chat.search_messages"));
+        assert!(client.has_tool("chat.count_messages"));
+        assert!(!client.has_tool("db.select"));
+        assert!(!client.has_tool("youtube.get_subtitles"));
+        assert_eq!(
+            client.canonical_tool_name("chat__search_messages"),
+            Some("chat.search_messages")
+        );
+        assert!(
+            client
+                .genai_tools()
+                .iter()
+                .any(|tool| tool.name.to_string() == "chat__count_messages")
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_call_validates_before_database_and_rejects_unavailable_tools() {
+        let config = crate::config::test_config();
+        let tools = vec![
+            Tool::new("chat.search_messages", "search", serde_json::Map::new()),
+            Tool::new("chat.count_messages", "count", serde_json::Map::new()),
+        ];
+        let client = McpClient::in_process(tools, lazy_chat_tools(), &config).unwrap();
+        let unavailable = client
+            .call("db.select", json!({}))
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unavailable.contains("unavailable MCP tool"),
+            "{unavailable}"
+        );
+        // Missing required fields fail deserialization before any database
+        // access (the pool is lazy and unreachable in this test).
+        let invalid = client
+            .call("chat.search_messages", json!({}))
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(invalid.contains("invalid arguments"), "{invalid}");
     }
 
     #[test]

@@ -33,9 +33,9 @@ fn record_validation(selector: u8, accepted: bool) {
     );
 }
 
-fn assert_invalid_params(error: rmcp::ErrorData) {
+fn assert_invalid_params(error: tg_ai_bot_teloxide::mcp::tools::ToolError) {
     assert_eq!(
-        error.code,
+        error.code(),
         rmcp::model::ErrorCode::INVALID_PARAMS,
         "semantic/subtitle input validation must use INVALID_PARAMS"
     );
@@ -143,7 +143,7 @@ fuzz_target!(|input: &[u8]| {
                         assert_eq!(page.has_more, args.offset + page.returned_chars < args.text.chars().count());
                     }
                     Err(error) => assert!(matches!(
-                        error.code,
+                        error.code(),
                         rmcp::model::ErrorCode::INVALID_PARAMS | rmcp::model::ErrorCode::INTERNAL_ERROR
                     )),
                 }

@@ -15,42 +15,48 @@ use crate::features::chat_read_api::ChatReadApi;
 
 use super::tools::{
     catalog, chat, db, media, semantic,
-    youtube_subtitles::{self, YoutubeSubtitlesConfig, YoutubeSubtitlesService},
+    youtube_subtitles::{self, YoutubeSubtitlesConfig},
 };
 
 /// A tools-only RMCP server over the reviewed, scoped chat read-model.
 ///
 /// The server has no database handle of its own: every data operation is
 /// delegated to `ChatReadApi`, which owns scope enforcement and read policy.
+/// Thin RMCP adapter over the canonical [`super::tools::ChatTools`]:
+/// this struct owns only tool schemas/descriptions and the
+/// `ToolError -> ErrorData` mapping. In-process callers use `ChatTools`
+/// directly and never construct this type.
 #[derive(Clone)]
 pub struct ChatMcpServer {
-    api: Arc<ChatReadApi>,
-    youtube_subtitles: Option<Arc<YoutubeSubtitlesService>>,
-    telegram_media: Option<media::TelegramMediaConfig>,
+    tools: super::tools::ChatTools,
 }
 
 impl ChatMcpServer {
     pub fn new(api: Arc<ChatReadApi>) -> Self {
         Self {
-            api,
-            youtube_subtitles: None,
-            telegram_media: None,
+            tools: super::tools::ChatTools::new(api),
         }
     }
 
-    pub fn with_youtube_subtitles(mut self, config: Option<YoutubeSubtitlesConfig>) -> Self {
-        self.youtube_subtitles =
-            config.map(|config| Arc::new(YoutubeSubtitlesService::new(config)));
-        self
+    pub fn with_youtube_subtitles(self, config: Option<YoutubeSubtitlesConfig>) -> Self {
+        Self {
+            tools: self.tools.with_youtube_subtitles(config),
+        }
     }
 
-    pub fn with_telegram_media(mut self, config: Option<media::TelegramMediaConfig>) -> Self {
-        self.telegram_media = config;
-        self
+    pub fn with_telegram_media(self, config: Option<media::TelegramMediaConfig>) -> Self {
+        Self {
+            tools: self.tools.with_telegram_media(config),
+        }
     }
 
     pub fn api(&self) -> &Arc<ChatReadApi> {
-        &self.api
+        &self.tools.api
+    }
+
+    /// Canonical tools behind this adapter (shared with in-process callers).
+    pub fn tools(&self) -> &super::tools::ChatTools {
+        &self.tools
     }
 }
 
@@ -64,7 +70,7 @@ impl ChatMcpServer {
         &self,
         Parameters(_): Parameters<catalog::ListTablesInput>,
     ) -> Json<catalog::ListTablesOutput> {
-        Json(catalog::list_tables(&self.api))
+        Json(catalog::list_tables(&self.tools.api))
     }
 
     #[tool(
@@ -75,7 +81,9 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<catalog::DescribeTableInput>,
     ) -> Result<Json<catalog::DescribeTableOutput>, rmcp::ErrorData> {
-        catalog::describe_table(&self.api, input).map(Json)
+        catalog::describe_table(&self.tools.api, input)
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -86,7 +94,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::SelectInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::select(&self.api, input).await.map(Json)
+        db::select(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -97,7 +108,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::ReadTextInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::read_text(&self.api, input).await.map(Json)
+        db::read_text(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -108,7 +122,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::FetchRowInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::fetch_row(&self.api, input).await.map(Json)
+        db::fetch_row(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -119,7 +136,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::CountInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::count(&self.api, input).await.map(Json)
+        db::count(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -130,7 +150,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::AggregateInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::aggregate(&self.api, input).await.map(Json)
+        db::aggregate(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -141,7 +164,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<db::SearchTextInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        db::search_text(&self.api, input).await.map(Json)
+        db::search_text(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -152,7 +178,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::SearchMessagesInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::search_messages(&self.api, input).await.map(Json)
+        chat::search_messages(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -163,9 +192,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<youtube_subtitles::GetSubtitlesInput>,
     ) -> Result<Json<youtube_subtitles::GetSubtitlesOutput>, rmcp::ErrorData> {
-        youtube_subtitles::get_subtitles(self.youtube_subtitles.as_deref(), input)
+        youtube_subtitles::get_subtitles(self.tools.youtube_subtitles.as_deref(), input)
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -176,7 +206,7 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<media::GetMediaInput>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        media::get_media(&self.api, self.telegram_media.as_ref(), input).await
+        media::get_media(&self.tools.api, self.tools.telegram_media.as_ref(), input).await
     }
 
     #[tool(
@@ -187,7 +217,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::CountMessagesInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::count_messages(&self.api, input).await.map(Json)
+        chat::count_messages(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -198,9 +231,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::CountMessagesInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::count_word_occurrences(&self.api, input)
+        chat::count_word_occurrences(&self.tools.api, input)
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -211,9 +245,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::SearchMessagesBatchInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::search_messages_batch(&self.api, input)
+        chat::search_messages_batch(&self.tools.api, input)
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -224,7 +259,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::RecentMessagesInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::recent_messages(&self.api, input).await.map(Json)
+        chat::recent_messages(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -235,7 +273,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::GetMessageInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::get_message(&self.api, input).await.map(Json)
+        chat::get_message(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -246,7 +287,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::MessageContextInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::message_context(&self.api, input).await.map(Json)
+        chat::message_context(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -257,7 +301,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::MessageIdInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::reply_thread(&self.api, input).await.map(Json)
+        chat::reply_thread(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -268,7 +315,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::UserInteractionsInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::user_interactions(&self.api, input).await.map(Json)
+        chat::user_interactions(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -279,7 +329,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<chat::UserProfileInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        chat::user_profile(&self.api, input).await.map(Json)
+        chat::user_profile(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -290,7 +343,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<semantic::ResolveUserInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::resolve_user(&self.api, input).await.map(Json)
+        semantic::resolve_user(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -301,7 +357,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<semantic::NotesListInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_chat_notes(&self.api, input).await.map(Json)
+        semantic::list_chat_notes(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -312,7 +371,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<semantic::UserNotesInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_user_notes(&self.api, input).await.map(Json)
+        semantic::list_user_notes(&self.tools.api, input)
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -323,20 +385,11 @@ impl ChatMcpServer {
         &self,
         Parameters(_): Parameters<semantic::EmptyInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_view(
-            &self.api,
-            "telegram_chat_users",
-            "spam_score",
-            vec![crate::features::chat_read_api::query::Filter {
-                column: "is_spammer".into(),
-                op: crate::features::chat_read_api::query::FilterOp::Eq,
-                value: Some(Value::Bool(true)),
-                values: vec![],
-                case_sensitive: false,
-            }],
-        )
-        .await
-        .map(Json)
+        self.tools
+            .call("moderation.list_spammers", &serde_json::json!({}))
+            .await
+            .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -347,9 +400,11 @@ impl ChatMcpServer {
         &self,
         Parameters(_): Parameters<semantic::EmptyInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_view(&self.api, "ask_runs", "created_at", vec![])
+        self.tools
+            .call("ask.list_runs", &serde_json::json!({}))
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -361,13 +416,14 @@ impl ChatMcpServer {
         Parameters(input): Parameters<semantic::ContentListInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
         semantic::list_content(
-            &self.api,
+            &self.tools.api,
             "voice_transcription_jobs",
             "raw_transcript",
             input,
         )
         .await
         .map(Json)
+        .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -378,9 +434,10 @@ impl ChatMcpServer {
         &self,
         Parameters(input): Parameters<semantic::ContentListInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_content(&self.api, "post_history_entries", "summary", input)
+        semantic::list_content(&self.tools.api, "post_history_entries", "summary", input)
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -391,9 +448,11 @@ impl ChatMcpServer {
         &self,
         Parameters(_): Parameters<semantic::EmptyInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_view(&self.api, "search_runs", "created_at", vec![])
+        self.tools
+            .call("search.list_runs", &serde_json::json!({}))
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 
     #[tool(
@@ -404,9 +463,11 @@ impl ChatMcpServer {
         &self,
         Parameters(_): Parameters<semantic::EmptyInput>,
     ) -> Result<Json<Value>, rmcp::ErrorData> {
-        semantic::list_view(&self.api, "llm_generations", "created_at", vec![])
+        self.tools
+            .call("llm.list_generations", &serde_json::json!({}))
             .await
             .map(Json)
+            .map_err(|e| e.to_error_data())
     }
 }
 
@@ -1055,5 +1116,15 @@ mod tests {
                 "youtube.get_subtitles",
             ]
         );
+        // Canonical in-process dispatch covers the same set minus the
+        // transport-only media assembly tool.
+        let mut canonical = super::super::tools::CHAT_TOOL_NAMES.to_vec();
+        canonical.sort_unstable();
+        let expected: Vec<&str> = actual
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != "chat.get_media")
+            .collect();
+        assert_eq!(canonical, expected);
     }
 }

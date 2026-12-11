@@ -35,9 +35,9 @@ fn record_validation(selector: u8, accepted: bool) {
     );
 }
 
-fn assert_validation_error(error: rmcp::ErrorData) {
+fn assert_validation_error(error: tg_ai_bot_teloxide::mcp::tools::ToolError) {
     assert_eq!(
-        error.code,
+        error.code(),
         rmcp::model::ErrorCode::INVALID_PARAMS,
         "chat input validation must use the stable invalid-params error code"
     );
