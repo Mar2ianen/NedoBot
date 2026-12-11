@@ -187,8 +187,17 @@ impl WorkerSupervisor {
         failure.map_or(Ok(()), Err)
     }
 
-    pub async fn shutdown_and_drain(&mut self) {
+    /// Requests shutdown of all spawned workers without draining.
+    /// `shutdown_and_drain` remains the bounded terminal path used by
+    /// `supervise_until`; this is the shared cancellation signal for
+    /// long-lived tasks owned by the same composition root.
+    pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
+    }
+
+    pub async fn shutdown_and_drain(&mut self) {
+        health::mark_shutdown();
+        self.shutdown();
         let drain_timeout = self.drain_timeout;
         let drain = async {
             while let Some(joined) = self.tasks.join_next_with_id().await {
@@ -564,6 +573,22 @@ mod tests {
         shutdown_tx.send_replace(true);
         worker.await.expect("worker should stop on cancellation");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_reaches_spawned_workers() {
+        let mut supervisor = WorkerSupervisor::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        supervisor.spawn(WorkerId::DecisionAudit, move |mut shutdown| async move {
+            let _ = shutdown.changed().await;
+            let _ = done_tx.send(());
+        });
+        supervisor.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("worker must observe shutdown signal")
+            .expect("worker must report shutdown observation");
+        supervisor.shutdown_and_drain().await;
     }
 
     #[tokio::test]
