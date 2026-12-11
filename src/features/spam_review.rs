@@ -1098,6 +1098,108 @@ mod tests {
         assert_eq!(parse_callback("spam_review:42:spam:x"), None);
     }
 
+    /// Characterization pin: unlike reports, `spam_review` accepts any i64
+    /// id (including <= 0) and any decision string (including empty);
+    /// `apply_callback` maps only `spam|normal` downstream. Tightening is a
+    /// separate fix decision, not this characterization.
+    #[test]
+    fn generated_callback_strings_pin_current_spam_review_grammar() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        fn oracle(data: &str) -> Option<(i64, &str)> {
+            let parts: Vec<&str> = data.split(':').collect();
+            if parts.len() != 3 || parts[0] != "spam_review" {
+                return None;
+            }
+            let id: i64 = parts[1].parse().ok()?;
+            Some((id, parts[2]))
+        }
+
+        let near_valid = (
+            prop_oneof![Just("spam_review".to_owned()), Just("report".to_owned()),],
+            prop_oneof![
+                (-10_i64..=1000).prop_map(|id| id.to_string()),
+                Just("9223372036854775807".to_owned()),
+                Just("9223372036854775808".to_owned()),
+            ],
+            prop_oneof![
+                Just("spam".to_owned()),
+                Just("normal".to_owned()),
+                Just("".to_owned()),
+                Just("anything".to_owned()),
+            ],
+            prop_oneof![Just("".to_owned()), Just(":x".to_owned())],
+        )
+            .prop_map(|(prefix, id, decision, extra)| format!("{prefix}:{id}:{decision}{extra}"));
+        let fragments = prop_oneof![
+            Just("spam_review".to_owned()),
+            Just("report".to_owned()),
+            Just("".to_owned()),
+            Just("0".to_owned()),
+            Just("-1".to_owned()),
+            Just("042".to_owned()),
+            Just("spam".to_owned()),
+            Just("normal".to_owned()),
+            ".*",
+        ];
+        let soup = proptest::collection::vec(fragments, 0..=5).prop_map(|parts| parts.join(":"));
+        let always_valid = (
+            (-1000_i64..=i64::MAX).prop_map(|id| id.to_string()),
+            prop_oneof![
+                Just("spam".to_owned()),
+                Just("normal".to_owned()),
+                Just("anything".to_owned()),
+                Just("".to_owned()),
+            ],
+        )
+            .prop_map(|(id, decision)| format!("spam_review:{id}:{decision}"));
+        let strategy = prop_oneof![3 => always_valid, 2 => near_valid, 1 => soup];
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08);
+        let mut runner = TestRunner::new(Config {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let accepted = std::cell::Cell::new(0_usize);
+        runner
+            .run(&strategy, |data| {
+                let expected = oracle(&data);
+                if expected.is_some() {
+                    accepted.set(accepted.get() + 1);
+                }
+                prop_assert_eq!(parse_callback(&data), expected);
+                // Cross-prefix differential: a spam_review string is never a
+                // report callback and vice versa.
+                if data.starts_with("spam_review") {
+                    prop_assert!(crate::features::reports::parse_callback(&data).is_none());
+                }
+                Ok(())
+            })
+            .expect("generated spam_review callback property");
+        assert!(
+            accepted.get() > 100,
+            "valid triplets hit only {}/512",
+            accepted.get()
+        );
+        assert_eq!(parse_callback("spam_review:42:spam"), Some((42, "spam")));
+        assert_eq!(parse_callback("spam_review:0:spam"), Some((0, "spam")));
+        assert_eq!(parse_callback("spam_review:-1:"), Some((-1, "")));
+        assert_eq!(
+            parse_callback("spam_review:42:promote"),
+            Some((42, "promote"))
+        );
+    }
+
     #[tokio::test]
     async fn review_chat_admins_are_authorized_but_regular_members_are_not() {
         assert!(mocked_chat_member_is_admin("administrator").await);

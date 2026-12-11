@@ -344,4 +344,72 @@ mod tests {
             DeliveryEffect::Unknown(failure(DeliveryErrorKind::Transport, None))
         );
     }
+
+    /// Characterization table over every remaining `RequestError`/`ApiError`
+    /// variant reachable from the pinned teloxide: the migration cannot
+    /// silently change certainty (e.g. unknown -> rejected would risk
+    /// duplicate sends) without this test failing.
+    #[test]
+    fn every_remaining_error_variant_classifies_with_pinned_certainty() {
+        let serialization = RequestError::Serialization(
+            serde_json::from_str::<serde_json::Value>("invalid JSON")
+                .unwrap_err()
+                .into(),
+        );
+        assert_eq!(
+            classify_request_result::<()>(Err(serialization)),
+            DeliveryEffect::NotAttempted(failure(DeliveryErrorKind::InvalidInput, None))
+        );
+        assert_eq!(
+            classify_request_result::<()>(Err(RequestError::Api(ApiError::InvalidToken))),
+            DeliveryEffect::Rejected(failure(DeliveryErrorKind::Configuration, None))
+        );
+        assert_eq!(
+            classify_request_result::<()>(Err(RequestError::Api(ApiError::MessageIsTooLong))),
+            DeliveryEffect::Rejected(failure(DeliveryErrorKind::PayloadRejected, None))
+        );
+        assert_eq!(
+            classify_request_result::<()>(Err(RequestError::Api(ApiError::BotBlocked))),
+            DeliveryEffect::Rejected(failure(DeliveryErrorKind::TelegramRejected, None))
+        );
+        assert_eq!(
+            classify_request_result::<()>(Err(RequestError::MigrateToChatId(ChatId(-42)))),
+            DeliveryEffect::Rejected(failure(DeliveryErrorKind::TelegramRejected, None))
+        );
+        let invalid_json = RequestError::InvalidJson {
+            source: std::sync::Arc::new(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            ),
+            raw: "private response".into(),
+        };
+        assert_eq!(
+            classify_request_result::<()>(Err(invalid_json)),
+            DeliveryEffect::Unknown(failure(DeliveryErrorKind::Transport, None))
+        );
+    }
+
+    // Network branch: build a real reqwest transport error against a
+    // closed loopback port (no external network) and pin its certainty.
+    #[tokio::test]
+    async fn network_error_classifies_as_unknown_transport() {
+        let error = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("closed loopback port must fail");
+        let network = RequestError::Network(std::sync::Arc::new(error));
+        assert_eq!(
+            classify_request_result::<()>(Err(network)),
+            DeliveryEffect::Unknown(failure(DeliveryErrorKind::Transport, None))
+        );
+    }
+
+    #[test]
+    fn confirmed_ok_stays_confirmed() {
+        // Confirmed path stays confirmed for an arbitrary Ok payload.
+        assert_eq!(
+            classify_request_result(Ok(7_i32)),
+            DeliveryEffect::Confirmed(7)
+        );
+    }
 }

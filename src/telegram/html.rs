@@ -177,4 +177,125 @@ mod tests {
         assert_eq!(truncate_text("abc", 10), "abc");
         assert_eq!(truncate_text("abcdef", 4), "abc…");
     }
+
+    fn property_seed() -> u64 {
+        std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08)
+    }
+
+    #[test]
+    fn generated_escape_matches_per_char_oracle() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        // Independent oracle: per-char mapping, '&' expanded in the same pass
+        // (catches replacement-order defects in the chained replace()).
+        fn oracle(text: &str) -> String {
+            let mut out = String::new();
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(property_seed()),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&".*", |text| {
+                let escaped = escape(&text);
+                prop_assert_eq!(&escaped, &oracle(&text));
+                // No raw metacharacters may survive outside the entities.
+                prop_assert!(!escaped.contains('<'));
+                prop_assert!(!escaped.contains('>'));
+                prop_assert!(!escaped.contains('"'));
+                Ok(())
+            })
+            .expect("generated escape property");
+    }
+
+    #[test]
+    fn generated_truncate_matches_char_count_oracle_and_pins_zero_limit() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(property_seed()),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&(any::<String>(), 0_usize..64), |(text, max_chars)| {
+                let total = text.chars().count();
+                let truncated = truncate_text(&text, max_chars);
+                if total <= max_chars {
+                    prop_assert_eq!(truncated, text);
+                } else if max_chars == 0 {
+                    // Characterization pin: limit 0 yields "…" (1 char),
+                    // a consequence of saturating_sub(1). Do not "fix" here.
+                    prop_assert_eq!(truncated.as_str(), "…");
+                } else {
+                    prop_assert_eq!(truncated.chars().count(), max_chars);
+                    prop_assert!(truncated.ends_with('…'));
+                    let prefix: String = text.chars().take(max_chars - 1).collect();
+                    prop_assert!(truncated.starts_with(&prefix));
+                }
+                Ok(())
+            })
+            .expect("generated truncate property");
+    }
+
+    #[test]
+    fn generated_is_safe_len_counts_chars_not_bytes_at_the_boundary() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        // Deterministic boundary pins with multibyte chars: 3900 chars of
+        // 'я' are 7800 bytes — a byte-counting mutant fails here, and a
+        // `<` mutant fails the exact-limit pin.
+        assert!(is_safe_len(&"я".repeat(SAFE_TEXT_LIMIT)));
+        assert!(!is_safe_len(&"я".repeat(SAFE_TEXT_LIMIT + 1)));
+        assert!(is_safe_len(&"a".repeat(SAFE_TEXT_LIMIT)));
+        assert!(!is_safe_len(&"a".repeat(SAFE_TEXT_LIMIT + 1)));
+
+        let strategy = prop_oneof![
+            (SAFE_TEXT_LIMIT - 2..SAFE_TEXT_LIMIT + 3).prop_map(|n| "я".repeat(n)),
+            "[a ]{0,5000}",
+            ".*",
+        ];
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(property_seed()),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&strategy, |text| {
+                let expected = text.chars().count() <= SAFE_TEXT_LIMIT;
+                prop_assert_eq!(is_safe_len(&text), expected);
+                Ok(())
+            })
+            .expect("generated safe-len property");
+    }
 }
