@@ -65,7 +65,8 @@ async fn dispatch_utility(
 ) -> ResponseResult<()> {
     match command {
         Command::Help => {
-            let descriptions = command_descriptions(&state.config, msg.chat.id.0);
+            let descriptions =
+                command_descriptions(&state.config, msg.chat.id.0, msg.chat.is_private());
             send_command_html(bot, msg, state, escape_html(&descriptions)).await?;
         }
         Command::Ping(args) => {
@@ -100,7 +101,7 @@ struct ChatScope {
 /// Statistics read scope: the invoking chat in groups, or the primary
 /// discussion chat in private chats (which have no managed chat scope).
 /// The reply itself always goes to `output_chat`.
-fn stats_scope_chat_id(discussion_chat_id: i64, chat_id: i64, is_private: bool) -> i64 {
+pub(super) fn stats_scope_chat_id(discussion_chat_id: i64, chat_id: i64, is_private: bool) -> i64 {
     if is_private {
         discussion_chat_id
     } else {
