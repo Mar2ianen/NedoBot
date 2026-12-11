@@ -207,6 +207,11 @@ pub enum Command {
         description = "alias /userstats: /userstatus <id|username> [-r|-p] [-e], или reply"
     )]
     UserStatus(String),
+    #[command(
+        rename = "me",
+        description = "своя статистика: /me [-r|-p] [-e]; явная цель /me <id|username> — как /userstats"
+    )]
+    Me(String),
 }
 
 #[cfg(all(test, feature = "moderation"))]
@@ -266,6 +271,8 @@ mod command_inventory_tests {
             ("/bottommsg", "nedobot"),
             ("/userstats 42", "nedobot"),
             ("/userstatus 42", "nedobot"),
+            ("/me", "nedobot"),
+            ("/me -p -e", "nedobot"),
         ] {
             assert!(
                 Command::parse(input, bot_name).is_ok(),

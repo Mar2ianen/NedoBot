@@ -79,7 +79,7 @@
 | Lane | Триггер | Что выполняет |
 |---|---|---|
 | `lint` (CI) | каждый PR/push/merge_group | `cargo fmt --check`, clippy `-D warnings`, `cargo doc` с `-D warnings`, `cargo deny check` (конфиг `deny.toml`, пин cargo-deny 0.22.3) |
-| `test` (CI) | каждый PR/push/merge_group | существующий checked-suite (`run_cargo_test_checked.py`): workspace-тесты, disposable PostgreSQL, feature-матрица, fixed-seed fuzz smoke |
+| `unit`/`fuzz`/`features`/`postgres` (CI) | каждый PR/push/merge_group | параллельные lanes: checked workspace-тесты, fixed-seed fuzz smoke, feature-матрица, disposable PostgreSQL; агрегатор `rust` требует успеха всех lanes, включая `lint` |
 | `stress-and-mutation` (nightly, пн) | schedule/dispatch | `run_quality_nightly.sh` (seed-матрица), 12 fuzz-таргетов по 30с + upload reproducers при падении, targeted cargo-mutants 27.1.0 |
 | `stateful-postgres` (nightly) | schedule/dispatch | PG lifecycle/stateful кейсы на disposable БД |
 | `gamma-pilot` (nightly) | schedule/dispatch | cargo-gamma 0.9.0 relational-only по одному файлу/оракулу (A/B против cargo-mutants; отдельный раннер — отдельный бюджет) |

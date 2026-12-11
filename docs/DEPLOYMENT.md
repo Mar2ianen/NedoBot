@@ -1472,13 +1472,24 @@ Smoke после выкладки: reply на старый rich-ответ, во
 
 ## Инстансы
 
-На vps-153 два community-инстанса одного бинаря, у каждого своя БД, env и
+На vps-153 два основных community-инстанса одного бинаря, у каждого своя БД, env и
 профиль. Общий только SQLite спам-репутации (один путь, разные `instance.id`).
 
 | Инстанс | Unit | Checkout / binary | Profile | Database |
 |---|---|---|---|---|
 | НедоNews (`nedonews`) | `tg-ai-bot-teloxide.service` | `/opt/tg-ai-bot-teloxide/target/release/` | `/etc/tg-ai-bot/llm_profiles.toml` | `tg_ai_bot` |
 | ПВО (`pvo`) | `nedobot-pvo.service` | `/opt/nedobot-pvo/target/release/` | `/etc/tg-ai-bot/pvo-llm_profiles.toml` | `tg_ai_bot_pvo` |
+| cursedchat (`cursedchat`, stats-only) | `nedobot-cursedchat.service` + `nedobot-cursedchat-mcp.service` | `/opt/nedobot-cursedchat/target/release/` | `/etc/tg-ai-bot/cursedchat-llm_profiles.toml` | `tg_ai_bot_cursedchat` |
+
+`cursedchat` поднят вручную 2026-12-11 из GH-артефакта сборки ветки
+`feat/me-alias` (run 48833147285, бинарь `6e7ea050…`): статистика и
+chat-эмбеддинги включены, `/ask`, voice, first_comment и модерация выключены,
+публичный MCP слушает `127.0.0.1:8789/mcp/cursedchat/v2`. Release workflow и
+`scripts/install_release_binaries.sh` пока написаны только под первые два
+инстанса и `nedonews-mcp`, поэтому бинари `cursedchat` обновляются вручную из
+того же release-артефакта (атомарная замена в
+`/opt/nedobot-cursedchat/target/release/` + restart только его юнитов) до
+расширения workflow на третий инстанс.
 
 Оба бинаря ставятся из одного артефакта (`scripts/install_release_binaries.sh`
 пишет в оба checkout). Рестарт и проверка всегда охватывают оба юнита, но
