@@ -6016,9 +6016,14 @@ async fn assert_report_deduplication_and_card_query(pool: &PgPool) {
         ReportCreation::RateLimited
     );
 
-    let card = load_report(pool, report_id)
-        .await
-        .expect("report card query must work against migrated schema");
+    let card = load_report(
+        pool,
+        report_id,
+        &teloxide::utils::time::TimeContext::from_name("Europe/Moscow")
+            .expect("test time zone must be valid"),
+    )
+    .await
+    .expect("report card query must work against migrated schema");
     assert_eq!(card.id, report_id);
     assert_eq!(card.target_text.as_deref(), Some("reported message"));
 

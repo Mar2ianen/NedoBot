@@ -331,7 +331,7 @@ pub async fn process_next_delivery(
     let Some(delivery) = claim_next_delivery(pool).await? else {
         return Ok(false);
     };
-    let report = repo::load_report(pool, delivery.report_id).await?;
+    let report = repo::load_report(pool, delivery.report_id, render_time).await?;
     let message = send_report_notification(bot, delivery.admin_user_id, &report, render_time).await;
     match message {
         Ok(message) => {
@@ -643,6 +643,7 @@ pub async fn apply_action(
     action: ReportAction,
     actor_id: i64,
     avatar_embeddings_enabled: bool,
+    render_time: &teloxide::utils::time::TimeContext,
 ) -> anyhow::Result<ReportActionResult> {
     let resolution = match action {
         ReportAction::Accept => ReportResolution::Accepted,
@@ -675,7 +676,7 @@ pub async fn apply_action(
     }
     // Подтверждённые решения уходят в корпус: accepted штампует спам,
     // rejected пишет confirmed-ham для reuse-сигналов.
-    let card = repo::load_report(pool, report_id).await?;
+    let card = repo::load_report(pool, report_id, render_time).await?;
     match action {
         ReportAction::Accept => {
             crate::features::labels::record_spam(
@@ -708,8 +709,12 @@ pub async fn apply_action(
     Ok(ReportActionResult::Applied(resolution))
 }
 
-pub async fn load_report(pool: &PgPool, report_id: i64) -> anyhow::Result<ReportCard> {
-    repo::load_report(pool, report_id).await
+pub async fn load_report(
+    pool: &PgPool,
+    report_id: i64,
+    render_time: &teloxide::utils::time::TimeContext,
+) -> anyhow::Result<ReportCard> {
+    repo::load_report(pool, report_id, render_time).await
 }
 
 pub fn report_target_context(msg: &Message, config: &crate::config::Config) -> anyhow::Result<()> {
