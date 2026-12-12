@@ -147,8 +147,8 @@ pub async fn handle(
             render_modlog(&state.pool, msg.chat.id.0, &targets, parsed.limit).await
         };
         match result {
-            Ok(text) => {
-                send_reply(bot, msg, state, &text).await?;
+            Ok(outcome) => {
+                send_reply_html(bot, msg, state, &outcome.html(&state.render_time)).await?;
             }
             Err(error) => {
                 tracing::error!(%error, command = kind.as_str(), "failed to read moderation history");
@@ -416,14 +416,17 @@ pub async fn handle(
     };
 
     match result {
-        Ok(text) => {
-            if let Err(error) = manual_moderation::finish_batch(&state.pool, batch.id, &text).await
+        Ok(outcome) => {
+            // Plain-форма — в durable result_text батча (переигрывание
+            // идёт через send_reply); HTML-форма — только свежая отправка.
+            let plain = outcome.plain();
+            if let Err(error) = manual_moderation::finish_batch(&state.pool, batch.id, &plain).await
             {
                 tracing::error!(%error, batch_id = batch.id, "failed to save moderation batch result");
                 send_reply(bot, msg, state, "Команда выполнена частично, но результат не удалось сохранить; проверь /modlog и Telegram.").await?;
                 return Ok(());
             }
-            send_reply(bot, msg, state, &text).await?;
+            send_reply_html(bot, msg, state, &outcome.html(&state.render_time)).await?;
             if matches!(
                 kind,
                 CommandKind::Mute | CommandKind::Ban | CommandKind::Warn
@@ -827,7 +830,7 @@ async fn apply_batch_restriction(
     duration: Option<std::time::Duration>,
     reason: Option<&str>,
     automatic: bool,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let BatchContext {
         bot,
         pool,
@@ -887,48 +890,55 @@ async fn apply_batch_restriction(
         sanction_kind,
     )
     .await?;
-    let outcomes: Vec<String> = executed
+    let outcomes: Vec<OutcomeLine> = executed
         .into_iter()
-        .map(|outcome| match outcome {
-            manual_moderation::TargetOutcome::AlreadyLimited { user_id } => {
-                format!("{user_id} — ограничен уже")
-            }
-            manual_moderation::TargetOutcome::AlreadyApplied {
-                user_id,
-                expires_at,
-            } => format!(
-                "{} — {} уже применено",
-                user_id,
-                action_label(action, expires_at)
-            ),
-            manual_moderation::TargetOutcome::PreviouslyFailed { user_id } => {
-                format!("{user_id} — предыдущее действие Telegram отклонил")
-            }
-            manual_moderation::TargetOutcome::Uncertain { user_id } => {
-                format!("{user_id} — исход действия не подтверждён; повтор запрещён")
-            }
-            manual_moderation::TargetOutcome::UnsupportedStatus { user_id, status } => {
-                format!("{user_id} — неподдерживаемое состояние действия {status}")
-            }
-            manual_moderation::TargetOutcome::AlreadyRunning { user_id } => {
-                format!("{user_id} — действие уже запущено другим обработчиком")
-            }
-            manual_moderation::TargetOutcome::Applied {
-                user_id,
-                expires_at,
-            } => format!("{} — {}", user_id, action_label(action, expires_at)),
-            manual_moderation::TargetOutcome::AppliedUnrecorded { user_id } => {
-                format!("{user_id} — применено в Telegram, запись требует сверки")
-            }
-            manual_moderation::TargetOutcome::Rejected { user_id } => {
-                format!("{user_id} — Telegram отклонил действие")
-            }
-            manual_moderation::TargetOutcome::Unknown { user_id } => {
-                format!("{user_id} — результат Telegram неизвестен")
-            }
+        .map(|outcome| {
+            let (user_id, suffix) = match outcome {
+                manual_moderation::TargetOutcome::AlreadyLimited { user_id } => {
+                    (user_id, " — ограничен уже".to_string())
+                }
+                manual_moderation::TargetOutcome::AlreadyApplied {
+                    user_id,
+                    expires_at,
+                } => (
+                    user_id,
+                    format!(" — {} уже применено", action_label(action, expires_at)),
+                ),
+                manual_moderation::TargetOutcome::PreviouslyFailed { user_id } => (
+                    user_id,
+                    " — предыдущее действие Telegram отклонил".to_string(),
+                ),
+                manual_moderation::TargetOutcome::Uncertain { user_id } => (
+                    user_id,
+                    " — исход действия не подтверждён; повтор запрещён".to_string(),
+                ),
+                manual_moderation::TargetOutcome::UnsupportedStatus { user_id, status } => (
+                    user_id,
+                    format!(" — неподдерживаемое состояние действия {status}"),
+                ),
+                manual_moderation::TargetOutcome::AlreadyRunning { user_id } => (
+                    user_id,
+                    " — действие уже запущено другим обработчиком".to_string(),
+                ),
+                manual_moderation::TargetOutcome::Applied {
+                    user_id,
+                    expires_at,
+                } => (user_id, format!(" — {}", action_label(action, expires_at))),
+                manual_moderation::TargetOutcome::AppliedUnrecorded { user_id } => (
+                    user_id,
+                    " — применено в Telegram, запись требует сверки".to_string(),
+                ),
+                manual_moderation::TargetOutcome::Rejected { user_id } => {
+                    (user_id, " — Telegram отклонил действие".to_string())
+                }
+                manual_moderation::TargetOutcome::Unknown { user_id } => {
+                    (user_id, " — результат Telegram неизвестен".to_string())
+                }
+            };
+            OutcomeLine::person_suffix(user_id, target_username(targets, user_id), suffix)
         })
         .collect();
-    Ok(outcomes.join("\n"))
+    Ok(BatchOutcome(outcomes))
 }
 
 async fn apply_batch_warnings(
@@ -936,7 +946,7 @@ async fn apply_batch_warnings(
     targets: &[Target],
     ttl: std::time::Duration,
     reason: Option<&str>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let BatchContext {
         pool,
         batch_id,
@@ -963,9 +973,13 @@ async fn apply_batch_warnings(
         if warning.should_escalate {
             escalation_targets.push(target.clone());
         }
-        outcomes.push(format!(
-            "{} — предупреждение №{} ({}/3 активных)",
-            target.user_id, warning.action_id, warning.active_count
+        outcomes.push(OutcomeLine::person_suffix(
+            target.user_id,
+            target.requested_username().map(str::to_owned),
+            format!(
+                " — предупреждение №{} ({}/3 активных)",
+                warning.action_id, warning.active_count
+            ),
         ));
     }
     if !escalation_targets.is_empty() {
@@ -978,9 +992,12 @@ async fn apply_batch_warnings(
             true,
         )
         .await?;
-        outcomes.push(format!("Автомут по порогу трёх предупреждений:\n{mutes}"));
+        outcomes.push(OutcomeLine::text(
+            "Автомут по порогу трёх предупреждений:".to_string(),
+        ));
+        outcomes.extend(mutes.0);
     }
-    Ok(outcomes.join("\n"))
+    Ok(BatchOutcome(outcomes))
 }
 
 async fn revoke_restrictions(
@@ -988,7 +1005,7 @@ async fn revoke_restrictions(
     targets: &[Target],
     expected_action: &str,
     reason: Option<&str>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let BatchContext {
         bot,
         pool,
@@ -1000,10 +1017,10 @@ async fn revoke_restrictions(
         match default_chat_permissions(bot, chat_id).await {
             Ok(permissions) => Some(permissions),
             Err(_) => {
-                return Ok(
+                return Ok(BatchOutcome::text(
                     "Снятие не выполнено: не удалось получить права чата; действий не изменено."
                         .to_string(),
-                );
+                ));
             }
         }
     } else {
@@ -1025,42 +1042,54 @@ async fn revoke_restrictions(
     let mut outcomes = Vec::new();
     for (target, prepared) in targets.iter().zip(claimed) {
         let Some(prepared) = prepared else {
-            outcomes.push(format!(
-                "{} — активная мера бота не найдена",
-                target.user_id
+            outcomes.push(OutcomeLine::person_suffix(
+                target.user_id,
+                target.requested_username().map(str::to_owned),
+                " — активная мера бота не найдена".to_string(),
             ));
             continue;
         };
         let action = prepared.action;
         match prepared.operation_status.as_str() {
             "succeeded" => {
-                outcomes.push(format!("{} — ограничение уже снято", target.user_id));
+                outcomes.push(OutcomeLine::person_suffix(
+                    target.user_id,
+                    target.requested_username().map(str::to_owned),
+                    " — ограничение уже снято".to_string(),
+                ));
                 continue;
             }
             "failed" => {
-                outcomes.push(format!("{} — Telegram отклонил снятие", target.user_id));
+                outcomes.push(OutcomeLine::person_suffix(
+                    target.user_id,
+                    target.requested_username().map(str::to_owned),
+                    " — Telegram отклонил снятие".to_string(),
+                ));
                 continue;
             }
             "unknown" | "processing" => {
-                outcomes.push(format!(
-                    "{} — исход Telegram неизвестен; повтор запрещён",
-                    target.user_id
+                outcomes.push(OutcomeLine::person_suffix(
+                    target.user_id,
+                    target.requested_username().map(str::to_owned),
+                    " — исход Telegram неизвестен; повтор запрещён".to_string(),
                 ));
                 continue;
             }
             "pending" => {}
             status => {
-                outcomes.push(format!(
-                    "{} — неподдерживаемое состояние операции {status}",
-                    target.user_id
+                outcomes.push(OutcomeLine::person_suffix(
+                    target.user_id,
+                    target.requested_username().map(str::to_owned),
+                    format!(" — неподдерживаемое состояние операции {status}"),
                 ));
                 continue;
             }
         }
         if !manual_moderation::start_restriction_revoke(pool, prepared.operation_id).await? {
-            outcomes.push(format!(
-                "{} — снятие уже запущено другим обработчиком",
-                target.user_id
+            outcomes.push(OutcomeLine::person_suffix(
+                target.user_id,
+                target.requested_username().map(str::to_owned),
+                " — снятие уже запущено другим обработчиком".to_string(),
             ));
             continue;
         }
@@ -1078,7 +1107,11 @@ async fn revoke_restrictions(
                     pool, batch_id, action.id, actor_id, true, false, reason,
                 )
                 .await?;
-                outcomes.push(format!("{} — ограничение снято", target.user_id));
+                outcomes.push(OutcomeLine::person_suffix(
+                    target.user_id,
+                    target.requested_username().map(str::to_owned),
+                    " — ограничение снято".to_string(),
+                ));
             }
             Err(error) => {
                 let unknown = telegram_outcome_unknown(&error);
@@ -1086,19 +1119,22 @@ async fn revoke_restrictions(
                     pool, batch_id, action.id, actor_id, false, unknown, reason,
                 )
                 .await?;
-                outcomes.push(format!(
-                    "{} — {}",
+                outcomes.push(OutcomeLine::person_suffix(
                     target.user_id,
-                    if unknown {
-                        "результат Telegram неизвестен"
-                    } else {
-                        "Telegram отклонил снятие"
-                    }
+                    target.requested_username().map(str::to_owned),
+                    format!(
+                        " — {}",
+                        if unknown {
+                            "результат Telegram неизвестен"
+                        } else {
+                            "Telegram отклонил снятие"
+                        }
+                    ),
                 ));
             }
         }
     }
-    Ok(outcomes.join("\n"))
+    Ok(BatchOutcome(outcomes))
 }
 
 async fn revoke_warning_batch(
@@ -1109,7 +1145,7 @@ async fn revoke_warning_batch(
     targets: &[Target],
     selection: manual_moderation::WarningSelection,
     reason: Option<&str>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let mut outcomes = Vec::new();
     for target in targets {
         let revoked = manual_moderation::revoke_warnings(
@@ -1122,44 +1158,50 @@ async fn revoke_warning_batch(
             reason,
         )
         .await?;
-        outcomes.push(if revoked.is_empty() {
-            format!("{} — активных предупреждений не найдено", target.user_id)
-        } else {
-            format!(
-                "{} — отозваны предупреждения {}",
-                target.user_id,
-                revoked
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
+        outcomes.push(OutcomeLine::person_suffix(
+            target.user_id,
+            target.requested_username().map(str::to_owned),
+            if revoked.is_empty() {
+                " — активных предупреждений не найдено".to_string()
+            } else {
+                format!(
+                    " — отозваны предупреждения {}",
+                    revoked
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+        ));
     }
-    Ok(outcomes.join("\n"))
+    Ok(BatchOutcome(outcomes))
 }
 
 async fn render_warnings(
     pool: &PgPool,
     chat_id: i64,
     targets: &[Target],
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let mut lines = Vec::new();
     for target in targets {
         let warnings = manual_moderation::list_warnings(pool, chat_id, target.user_id, 20).await?;
-        lines.push(format!(
-            "{} — активных: {}",
+        lines.push(OutcomeLine::person_suffix(
             target.user_id,
-            manual_moderation::active_warning_count(pool, chat_id, target.user_id).await?
+            target.requested_username().map(str::to_owned),
+            format!(
+                " — активных: {}",
+                manual_moderation::active_warning_count(pool, chat_id, target.user_id).await?
+            ),
         ));
         for warning in warnings {
-            lines.push(format_action(&warning));
+            lines.push(format_action_line(&warning));
         }
     }
     Ok(if lines.is_empty() {
-        "Укажи цель reply, ID или известным @username.".to_string()
+        BatchOutcome::text("Укажи цель reply, ID или известным @username.".to_string())
     } else {
-        lines.join("\n")
+        BatchOutcome(lines)
     })
 }
 
@@ -1168,17 +1210,13 @@ async fn render_modlog(
     chat_id: i64,
     targets: &[Target],
     limit: i64,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let target = targets.first().map(|target| target.user_id);
     let actions = manual_moderation::list_actions(pool, chat_id, target, limit).await?;
     Ok(if actions.is_empty() {
-        "Записей модерации нет.".to_string()
+        BatchOutcome::text("Записей модерации нет.".to_string())
     } else {
-        actions
-            .iter()
-            .map(format_action)
-            .collect::<Vec<_>>()
-            .join("\n")
+        BatchOutcome(actions.iter().map(format_action_line).collect::<Vec<_>>())
     })
 }
 
@@ -1188,9 +1226,11 @@ async fn undo_latest_batch(
     undo_batch_id: i64,
     chat_id: ChatId,
     actor_id: i64,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<BatchOutcome> {
     let Some(batch_id) = manual_moderation::latest_batch(pool, chat_id.0, actor_id).await? else {
-        return Ok("Нет ранее применённых команд модерации для отмены.".to_string());
+        return Ok(BatchOutcome::text(
+            "Нет ранее применённых команд модерации для отмены.".to_string(),
+        ));
     };
     let actions = manual_moderation::actions_in_batch(pool, batch_id).await?;
     let needs_default_permissions = actions.iter().any(|action| {
@@ -1201,10 +1241,10 @@ async fn undo_latest_batch(
         match default_chat_permissions(bot, chat_id).await {
             Ok(permissions) => Some(permissions),
             Err(_) => {
-                return Ok(
+                return Ok(BatchOutcome::text(
                     "Отмена не выполнена: не удалось получить права чата; действий не изменено."
                         .to_string(),
-                );
+                ));
             }
         }
     } else {
@@ -1222,17 +1262,29 @@ async fn undo_latest_batch(
         {
             Ok(member) => member,
             Err(_) => {
-                return Ok(format!(
-                    "Отмена не выполнена: не удалось проверить пользователя {}; ни одно действие не изменено.",
-                    action.target_user_id
-                ));
+                return Ok(BatchOutcome(vec![OutcomeLine(vec![
+                    Segment::Text(
+                        "Отмена не выполнена: не удалось проверить пользователя ".to_string(),
+                    ),
+                    Segment::Person {
+                        user_id: action.target_user_id,
+                        username: None,
+                    },
+                    Segment::Text("; ни одно действие не изменено.".to_string()),
+                ])]));
             }
         };
         if member.user.is_bot || member.kind.is_privileged() {
-            return Ok(format!(
-                "Отмена не выполнена: пользователь {} теперь бот или администратор; ни одно действие не изменено.",
-                action.target_user_id
-            ));
+            return Ok(BatchOutcome(vec![OutcomeLine(vec![
+                Segment::Text("Отмена не выполнена: пользователь ".to_string()),
+                Segment::Person {
+                    user_id: action.target_user_id,
+                    username: None,
+                },
+                Segment::Text(
+                    " теперь бот или администратор; ни одно действие не изменено.".to_string(),
+                ),
+            ])]));
         }
         // Сверяем все видимые ограничения до первого изменения Telegram.
         let has_restriction_action = actions.iter().any(|candidate| {
@@ -1252,9 +1304,9 @@ async fn undo_latest_batch(
                 local_restriction.as_deref(),
                 action.target_user_id,
             ) {
-                return Ok(format!(
+                return Ok(BatchOutcome::text(format!(
                     "Отмена не выполнена: {error}; ни одно действие не изменено."
-                ));
+                )));
             }
         }
     }
@@ -1268,10 +1320,27 @@ async fn undo_latest_batch(
         )
         .await?
         {
-            UndoClaim::WarningRevoked => outcomes.push(format!("{} — warn #{} отменён", action.target_user_id, action.id)),
-            UndoClaim::WarningRestored => outcomes.push(format!("{} — warn #{} восстановлен", action.target_user_id, action.id)),
-            UndoClaim::Conflict => outcomes.push(format!("{} — пропуск: после команды появилось более новое действие или исход не подтверждён", action.target_user_id)),
-            UndoClaim::Expired => outcomes.push(format!("{} — пропуск: мера уже истекла", action.target_user_id)),
+            UndoClaim::WarningRevoked => outcomes.push(OutcomeLine::person_suffix(
+                action.target_user_id,
+                None,
+                format!(" — предупреждение #{} отменено", action.id),
+            )),
+            UndoClaim::WarningRestored => outcomes.push(OutcomeLine::person_suffix(
+                action.target_user_id,
+                None,
+                format!(" — предупреждение #{} восстановлено", action.id),
+            )),
+            UndoClaim::Conflict => outcomes.push(OutcomeLine::person_suffix(
+                action.target_user_id,
+                None,
+                " — пропуск: после команды появилось более новое действие или исход не подтверждён"
+                    .to_string(),
+            )),
+            UndoClaim::Expired => outcomes.push(OutcomeLine::person_suffix(
+                action.target_user_id,
+                None,
+                " — пропуск: мера уже истекла".to_string(),
+            )),
             claim @ (UndoClaim::RestrictionClaimed | UndoClaim::RestrictionReapplyClaimed) => {
                 let reapply = claim == UndoClaim::RestrictionReapplyClaimed;
                 let previous = if reapply {
@@ -1280,9 +1349,10 @@ async fn undo_latest_batch(
                     manual_moderation::undo_previous_action(pool, action.id).await?
                 };
                 if !manual_moderation::start_undo_operation(pool, undo_batch_id, action.id).await? {
-                    outcomes.push(format!(
-                        "{} — отмена уже запущена другим обработчиком",
-                        action.target_user_id
+                    outcomes.push(OutcomeLine::person_suffix(
+                        action.target_user_id,
+                        None,
+                        " — отмена уже запущена другим обработчиком".to_string(),
                     ));
                     continue;
                 }
@@ -1312,28 +1382,48 @@ async fn undo_latest_batch(
                     reapply,
                 )
                 .await?;
-                outcomes.push(format!(
-                    "{} — {}",
+                outcomes.push(OutcomeLine::person_suffix(
                     action.target_user_id,
-                    if success {
-                        if reapply {
-                            if action.action == "ban" { "бан восстановлен" } else { "мут восстановлен" }
+                    None,
+                    format!(
+                        " — {}",
+                        if success {
+                            if reapply {
+                                if action.action == "ban" {
+                                    "бан восстановлен"
+                                } else {
+                                    "мут восстановлен"
+                                }
+                            } else {
+                                previous.as_ref().map_or(
+                                    "ограничение снято",
+                                    |old| {
+                                        if old.action == "ban" {
+                                            "предыдущий бан восстановлен"
+                                        } else {
+                                            "предыдущий mute восстановлен"
+                                        }
+                                    },
+                                )
+                            }
+                        } else if unknown {
+                            "результат Telegram неизвестен"
                         } else {
-                            previous.as_ref().map_or("ограничение снято", |old| if old.action == "ban" { "предыдущий бан восстановлен" } else { "предыдущий mute восстановлен" })
+                            if reapply {
+                                "Telegram отклонил восстановление"
+                            } else {
+                                "Telegram отклонил отмену"
+                            }
                         }
-                    } else if unknown {
-                        "результат Telegram неизвестен"
-                    } else {
-                        if reapply { "Telegram отклонил восстановление" } else { "Telegram отклонил отмену" }
-                    }
+                    ),
                 ));
             }
         }
     }
     Ok(if outcomes.is_empty() {
-        "В отменяемой команде не осталось активных действий.".to_string()
+        BatchOutcome::text("В отменяемой команде не осталось активных действий.".to_string())
     } else {
-        outcomes.join("\n")
+        BatchOutcome(outcomes)
     })
 }
 
@@ -1470,6 +1560,146 @@ async fn default_chat_permissions(
     })
 }
 
+/// D15/D16: исход команды модерации как сегменты. Plain-форма хранится в
+/// `result_text` батча и переигрывается как есть; HTML-форма отправляется
+/// при свежем выполнении (Person — кликабельная ссылка на профиль).
+#[derive(Debug, Clone)]
+enum Segment {
+    Text(String),
+    Person {
+        user_id: i64,
+        username: Option<String>,
+    },
+    /// D6: native tg-time в HTML-форме; plain-форма хранит прежний
+    /// UTC-текст для durable result_text.
+    Time {
+        unix: i64,
+        plain: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct OutcomeLine(Vec<Segment>);
+
+impl OutcomeLine {
+    fn text(text: String) -> Self {
+        Self(vec![Segment::Text(text)])
+    }
+
+    fn person_suffix(user_id: i64, username: Option<String>, suffix: String) -> Self {
+        Self(vec![
+            Segment::Person { user_id, username },
+            Segment::Text(suffix),
+        ])
+    }
+
+    fn plain(&self) -> String {
+        self.0
+            .iter()
+            .map(|segment| match segment {
+                Segment::Text(text) => text.clone(),
+                Segment::Person { user_id, .. } => user_id.to_string(),
+                Segment::Time { plain, .. } => plain.clone(),
+            })
+            .collect()
+    }
+
+    fn html(&self, time: &teloxide::utils::time::TimeContext) -> String {
+        self.0
+            .iter()
+            .map(|segment| match segment {
+                Segment::Text(text) => Html::text(text).into_string(),
+                Segment::Time { unix, .. } => {
+                    teloxide::utils::time::DateTimeToken::instant_in_unix(
+                        time,
+                        *unix,
+                        teloxide::utils::time::DateTimeFormat::DateTime,
+                    )
+                    .expect("recorded timestamp must fit into a Telegram timestamp")
+                    .to_html()
+                }
+                Segment::Person { user_id, username } => {
+                    let label = username.as_deref().map_or_else(
+                        || user_id.to_string(),
+                        |name| {
+                            let name = name.trim();
+                            if name.starts_with('@') {
+                                name.to_owned()
+                            } else {
+                                format!("@{name}")
+                            }
+                        },
+                    );
+                    Html::link(
+                        label,
+                        crate::features::stats::types::profile_url_for(
+                            *user_id,
+                            username.as_deref(),
+                        ),
+                    )
+                    .into_string()
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BatchOutcome(Vec<OutcomeLine>);
+
+impl BatchOutcome {
+    fn text(text: String) -> Self {
+        Self(vec![OutcomeLine::text(text)])
+    }
+
+    fn plain(&self) -> String {
+        self.0
+            .iter()
+            .map(OutcomeLine::plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn html(&self, time: &teloxide::utils::time::TimeContext) -> String {
+        self.0
+            .iter()
+            .map(|line| line.html(time))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn target_username(targets: &[Target], user_id: i64) -> Option<String> {
+    targets
+        .iter()
+        .find(|target| target.user_id == user_id)
+        .and_then(|target| target.requested_username().map(str::to_owned))
+}
+
+fn human_action_label(action: &str) -> &'static str {
+    match action {
+        "mute" => "мут",
+        "ban" => "бан",
+        "warn" => "предупреждение",
+        "auto_mute" => "автомут",
+        _ => "действие",
+    }
+}
+
+fn human_action_status(status: &str) -> &'static str {
+    match status {
+        "pending" => "ожидает",
+        "processing" => "выполняется",
+        "applied" => "применено",
+        "failed" => "не удалось",
+        "unknown" => "исход не подтверждён",
+        "revoked" => "снято",
+        "superseded" => "заменено",
+        "expired" => "истекло",
+        _ => "статус неизвестен",
+    }
+}
+
 fn telegram_outcome_unknown(error: &teloxide::RequestError) -> bool {
     crate::telegram::restriction_port::classify_telegram_error(error)
         == manual_moderation::EffectOutcome::Unknown
@@ -1489,11 +1719,7 @@ fn action_label(action: &str, expires_at: Option<chrono::DateTime<Utc>>) -> Stri
     }
 }
 
-fn format_action(action: &ActionRecord) -> String {
-    let until = action
-        .expires_at
-        .map(|expires_at| expires_at.format("%d.%m.%Y %H:%M UTC").to_string())
-        .unwrap_or_else(|| "навсегда".to_string());
+fn format_action_line(action: &ActionRecord) -> OutcomeLine {
     let reason = action
         .reason
         .as_deref()
@@ -1504,16 +1730,36 @@ fn format_action(action: &ActionRecord) -> String {
     } else {
         "ручн."
     };
-    format!(
-        "#{} {} ({source}) → {} · {} · до {}{} · actor {}",
-        action.id,
-        action.action,
-        action.status,
-        action.created_at.format("%d.%m.%Y %H:%M UTC"),
+    let until = action.expires_at.map_or_else(
+        || Segment::Text("навсегда".to_string()),
+        |expires_at| Segment::Time {
+            unix: expires_at.timestamp(),
+            plain: expires_at.format("%d.%m.%Y %H:%M UTC").to_string(),
+        },
+    );
+    OutcomeLine(vec![
+        Segment::Text(format!("#{} ", action.id)),
+        Segment::Person {
+            user_id: action.target_user_id,
+            username: None,
+        },
+        Segment::Text(format!(
+            " — {} ({source}) → {} · ",
+            human_action_label(&action.action),
+            human_action_status(&action.status),
+        )),
+        Segment::Time {
+            unix: action.created_at.timestamp(),
+            plain: action.created_at.format("%d.%m.%Y %H:%M UTC").to_string(),
+        },
+        Segment::Text(" · до ".to_string()),
         until,
-        reason,
-        action.actor_user_id
-    )
+        Segment::Text(format!("{reason} · actor ")),
+        Segment::Person {
+            user_id: action.actor_user_id,
+            username: None,
+        },
+    ])
 }
 
 pub(super) async fn send_reply(
@@ -1550,6 +1796,11 @@ pub(super) async fn send_reply_html(
 
 #[cfg(test)]
 mod tests {
+    fn test_time() -> teloxide::utils::time::TimeContext {
+        teloxide::utils::time::TimeContext::from_name("Europe/Moscow")
+            .expect("test time zone must be valid")
+    }
+
     use super::*;
     use axum::{Json, Router, body::Bytes, extract::State, http::Uri, routing::post};
     use serde_json::{Value, json};
@@ -2539,6 +2790,35 @@ mod tests {
     }
 
     #[test]
+    fn outcome_line_renders_plain_for_storage_and_html_for_send() {
+        let line = OutcomeLine::person_suffix(
+            42,
+            Some("@artem".to_string()),
+            " — применено <b>".to_string(),
+        );
+        assert_eq!(line.plain(), "42 — применено <b>");
+        let html = line.html(&test_time());
+        assert!(
+            html.contains(r#"<a href="https://t.me/artem">@artem</a>"#),
+            "{html}"
+        );
+        assert!(html.contains("&lt;b&gt;"), "{html}");
+
+        let anonymous = OutcomeLine::person_suffix(7, None, " — ограничение снято".to_string());
+        assert_eq!(anonymous.plain(), "7 — ограничение снято");
+        assert!(
+            anonymous
+                .html(&test_time())
+                .contains(r#"<a href="tg://user?id=7">7</a>"#),
+            "{}",
+            anonymous.html(&test_time())
+        );
+
+        let batch = BatchOutcome(vec![line, anonymous]);
+        assert_eq!(batch.plain(), "42 — применено <b>\n7 — ограничение снято");
+    }
+
+    #[test]
     fn reason_output_is_escaped_before_telegram_html() {
         let action = ActionRecord {
             id: 1,
@@ -2554,10 +2834,17 @@ mod tests {
             supersedes_action_id: None,
             automatic: false,
         };
-        assert!(
-            Html::text(format_action(&action))
-                .as_str()
-                .contains("&lt;script&gt;")
-        );
+        let line = format_action_line(&action);
+        assert!(Html::text(line.plain()).as_str().contains("&lt;script&gt;"));
+        // D16: человекочитаемые подписи вместо raw action/status.
+        let plain = line.plain();
+        assert!(plain.contains("предупреждение"), "{plain}");
+        assert!(plain.contains("применено"), "{plain}");
+        assert!(!plain.contains("warn"), "{plain}");
+        assert!(!plain.contains("applied"), "{plain}");
+        let html = line.html(&test_time());
+        assert!(html.contains("<tg-time unix="), "{html}");
+        assert!(html.contains("tg://user?id=2"), "{html}");
+        assert!(html.contains("tg://user?id=3"), "{html}");
     }
 }
