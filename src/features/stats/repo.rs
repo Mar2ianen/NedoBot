@@ -240,12 +240,12 @@ pub async fn user_moderation_summary(
         r#"select restriction.action as active_restriction,
                   restriction.expires_at as restriction_expires_at,
                   (select count(*) from manual_moderation_actions warning
-                   where warning.chat_id = $1 and warning.target_user_id = $2
+                   where warning.chat_id = $1 and warning.target_kind = 'user' and warning.target_user_id = $2
                      and warning.action = 'warn' and warning.status = 'applied'
                      and (warning.expires_at is null or warning.expires_at > now())) as active_warnings,
                   exists (
                     select 1 from manual_moderation_actions uncertain
-                    where uncertain.chat_id = $1 and uncertain.target_user_id = $2
+                    where uncertain.chat_id = $1 and uncertain.target_kind = 'user' and uncertain.target_user_id = $2
                       and uncertain.action in ('mute', 'ban', 'auto_mute')
                       and uncertain.status = 'unknown'
                       and (uncertain.expires_at is null or uncertain.expires_at > now())
@@ -253,7 +253,7 @@ pub async fn user_moderation_summary(
            from (select 1) seed
            left join lateral (
              select action, expires_at from manual_moderation_actions
-             where chat_id = $1 and target_user_id = $2 and action in ('mute', 'ban', 'auto_mute')
+             where chat_id = $1 and target_kind = 'user' and target_user_id = $2 and action in ('mute', 'ban', 'auto_mute')
                and status = 'applied' and (expires_at is null or expires_at > now())
              order by created_at desc, id desc limit 1
            ) restriction on true"#,
