@@ -727,6 +727,42 @@ pub async fn mark_embedding_failed(
     CasResult::from_rows_affected(update.rows_affected())
 }
 
+use crate::features::jobs::policy::WorkerPollPolicy;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_embedding_worker(
+    supervisor: &mut WorkerSupervisor,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    if !config.chat_retrieval_embeddings_enabled {
+        return;
+    }
+    let poll = config.chat_retrieval_embedding_poll_sec;
+    supervisor.spawn(
+        WorkerId::ChatRetrievalEmbedding,
+        move |shutdown| async move {
+            run_poll_worker(
+                WorkerSpec::new(
+                    WorkerId::ChatRetrievalEmbedding,
+                    WorkerPollPolicy::new(poll, poll),
+                ),
+                shutdown,
+                || async {
+                    match process_next_embedding_batch(&pool, &config).await {
+                        Ok(true) => PollOutcome::Processed,
+                        Ok(false) => PollOutcome::Idle,
+                        Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                    }
+                },
+            )
+            .await;
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

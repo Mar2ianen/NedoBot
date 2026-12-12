@@ -1070,6 +1070,33 @@ fn classify_audit_failure(error: &anyhow::Error) -> AuditFailure {
     }
 }
 
+use crate::features::jobs::policy::EXTERNAL_ANALYSIS_POLL;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::prelude::Bot,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    supervisor.spawn(WorkerId::NewUserAudit, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::NewUserAudit, EXTERNAL_ANALYSIS_POLL),
+            shutdown,
+            || async {
+                match process_next_new_user_audit_job(&bot, &pool, &config).await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::{

@@ -682,6 +682,32 @@ pub fn report_target_context(msg: &Message, config: &crate::config::Config) -> a
     Ok(())
 }
 
+use crate::features::jobs::policy::EXTERNAL_ANALYSIS_POLL;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_delivery_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::prelude::Bot,
+    pool: sqlx::PgPool,
+) {
+    supervisor.spawn(WorkerId::ReportDelivery, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::ReportDelivery, EXTERNAL_ANALYSIS_POLL),
+            shutdown,
+            || async {
+                match process_next_delivery(&bot, &pool).await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("delivery_operation_failed"),
+                }
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
