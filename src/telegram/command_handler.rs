@@ -476,6 +476,7 @@ async fn handle_notspam_command(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
     let resource = crate::features::permissions::Resource::NotSpamTarget {
@@ -568,14 +569,60 @@ async fn handle_note_command(
     if !managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ask) {
         return Ok(());
     }
-    let allowed = state.config.owner_telegram_id == Some(author.id.0 as i64)
-        || (state.config.ask_allow_chat_admins
-            && bot
-                .get_chat_member(msg.chat.id, author.id)
-                .await
-                .map(|member| member.kind.is_privileged())
-                .unwrap_or(false));
-    if !allowed {
+    let subject = crate::features::permissions::AuthenticatedSubject::TelegramUser {
+        user_id: author.id.0 as i64,
+        is_bot: author.is_bot,
+    };
+    let facts = |live_admin| crate::features::permissions::PolicyFacts {
+        owner_id: state.config.owner_telegram_id,
+        reviewer_ids: &[],
+        live_admin,
+        actor_privileged: false,
+        actor_can_restrict: false,
+        bot_can_restrict: false,
+        ask: crate::features::permissions::AskFacts {
+            allow_chat_admins: state.config.ask_allow_chat_admins,
+            ..crate::features::permissions::AskFacts::default()
+        },
+    };
+    use crate::features::permissions::LiveAdminStatus;
+    let mut decision = crate::features::permissions::decide(
+        subject,
+        crate::features::permissions::Action::WriteNote,
+        &crate::features::permissions::Resource::AskConversation {
+            chat_id: msg.chat.id.0,
+        },
+        &crate::features::permissions::Scope::Chat {
+            chat_id: msg.chat.id.0,
+        },
+        &facts(LiveAdminStatus::NotFetched),
+    );
+    if !decision.is_allow() && decision.evidence_unavailable() && state.config.ask_allow_chat_admins
+    {
+        let live = bot
+            .get_chat_member(msg.chat.id, author.id)
+            .await
+            .map(|member| {
+                if member.kind.is_privileged() {
+                    LiveAdminStatus::Admin
+                } else {
+                    LiveAdminStatus::NotAdmin
+                }
+            })
+            .unwrap_or(LiveAdminStatus::NotAdmin);
+        decision = crate::features::permissions::decide(
+            subject,
+            crate::features::permissions::Action::WriteNote,
+            &crate::features::permissions::Resource::AskConversation {
+                chat_id: msg.chat.id.0,
+            },
+            &crate::features::permissions::Scope::Chat {
+                chat_id: msg.chat.id.0,
+            },
+            &facts(live),
+        );
+    }
+    if !decision.is_allow() {
         return Ok(());
     }
     let result = match target_user_id {
@@ -763,11 +810,44 @@ async fn run_ask_command(
         .as_deref()
         .and_then(|key| config.chat_by_key(key))
         .map(|chat| chat.config.id);
-    let is_private_allowed = msg.chat.is_private()
-        && private_scope_chat_id.is_some()
-        && config.ask_private_user_ids.contains(&(user.id.0 as i64));
-    let is_ask_chat = managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask);
-    if !config.ask_enabled || (!is_ask_chat && !is_private_allowed) {
+    let is_authorized = {
+        use crate::features::permissions::{
+            Action, AskFacts, AuthenticatedSubject, PolicyFacts, Resource, Scope, decide,
+        };
+        let facts = PolicyFacts {
+            owner_id: config.owner_telegram_id,
+            reviewer_ids: &[],
+            live_admin: crate::features::permissions::LiveAdminStatus::NotFetched,
+            actor_privileged: false,
+            actor_can_restrict: false,
+            bot_can_restrict: false,
+            ask: AskFacts {
+                enabled: config.ask_enabled,
+                chat_allowed: managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask),
+                is_private: msg.chat.is_private(),
+                private_gateway_enabled: config.community.ask.gateway.private_messages_enabled,
+                default_chat_resolves: private_scope_chat_id.is_some(),
+                private_user_ids: &config.ask_private_user_ids,
+                allow_chat_admins: false,
+            },
+        };
+        decide(
+            AuthenticatedSubject::TelegramUser {
+                user_id: user.id.0 as i64,
+                is_bot: user.is_bot,
+            },
+            Action::AskCommand,
+            &Resource::AskConversation {
+                chat_id: msg.chat.id.0,
+            },
+            &Scope::Chat {
+                chat_id: msg.chat.id.0,
+            },
+            &facts,
+        )
+        .is_allow()
+    };
+    if !is_authorized {
         release_ask_update(state, msg, claim_token).await;
         return Ok(());
     }
@@ -1041,11 +1121,44 @@ async fn handle_forget_command(
         .as_deref()
         .and_then(|key| config.chat_by_key(key))
         .map(|chat| chat.config.id);
-    let private_allowed = msg.chat.is_private()
-        && default_chat.is_some()
-        && config.ask_private_user_ids.contains(&(user.id.0 as i64));
-    let chat_allowed = managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask);
-    if !config.ask_enabled || (!private_allowed && !chat_allowed) {
+    let is_authorized = {
+        use crate::features::permissions::{
+            Action, AskFacts, AuthenticatedSubject, PolicyFacts, Resource, Scope, decide,
+        };
+        let facts = PolicyFacts {
+            owner_id: config.owner_telegram_id,
+            reviewer_ids: &[],
+            live_admin: crate::features::permissions::LiveAdminStatus::NotFetched,
+            actor_privileged: false,
+            actor_can_restrict: false,
+            bot_can_restrict: false,
+            ask: AskFacts {
+                enabled: config.ask_enabled,
+                chat_allowed: managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask),
+                is_private: msg.chat.is_private(),
+                private_gateway_enabled: config.community.ask.gateway.private_messages_enabled,
+                default_chat_resolves: default_chat.is_some(),
+                private_user_ids: &config.ask_private_user_ids,
+                allow_chat_admins: false,
+            },
+        };
+        decide(
+            AuthenticatedSubject::TelegramUser {
+                user_id: user.id.0 as i64,
+                is_bot: user.is_bot,
+            },
+            Action::ForgetMemory,
+            &Resource::AskConversation {
+                chat_id: msg.chat.id.0,
+            },
+            &Scope::Chat {
+                chat_id: msg.chat.id.0,
+            },
+            &facts,
+        )
+        .is_allow()
+    };
+    if !is_authorized {
         return Ok(());
     }
     let retrieval_scope_chat_id =

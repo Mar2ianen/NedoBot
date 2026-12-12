@@ -529,6 +529,7 @@ pub(super) async fn authorize_actor(
         actor_privileged: actor_member.kind.is_privileged(),
         actor_can_restrict: actor_member.kind.can_restrict_members(),
         bot_can_restrict,
+        ask: crate::features::permissions::AskFacts::default(),
     };
     // Phase 1: actor facts only. The bot's rights are fetched lazily,
     // exactly when the first decision says they are the missing piece —
