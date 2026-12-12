@@ -10,8 +10,9 @@ use super::repo::{self, ActionPreparation};
 use super::types::SanctionKind;
 
 pub use teloxide_moderation::{
-    EffectOutcome, ModerationStore, PreparedRevoke, RevokeOutcome, RevokePreparation, RevokeStore,
-    TargetOutcome, TelegramEffectPort,
+    EffectOutcome, ModerationStore, PreparedRevoke, RecordedWarning, RevokeOutcome,
+    RevokePreparation, RevokeStore, TargetOutcome, TelegramEffectPort, WarnOutcome,
+    WarnPreparation, WarnStore,
 };
 
 /// PostgreSQL store adapter over the existing repo functions.
@@ -140,6 +141,57 @@ impl RevokeStore for PgModerationStore {
         .await
         .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
     }
+}
+
+#[async_trait]
+impl WarnStore for PgModerationStore {
+    async fn add_warnings(
+        &self,
+        preparation: &WarnPreparation,
+    ) -> Result<Vec<RecordedWarning>, teloxide_moderation::Error> {
+        let recorded = repo::add_warnings_batch(
+            &self.pool,
+            preparation.batch_id,
+            preparation.chat_id,
+            &preparation.target_user_ids,
+            preparation.actor_user_id,
+            preparation.ttl,
+            preparation.reason.as_deref(),
+        )
+        .await
+        .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))?;
+        Ok(recorded
+            .into_iter()
+            .map(|warning| RecordedWarning {
+                action_id: warning.action_id,
+                active_count: warning.active_count,
+                should_escalate: warning.should_escalate,
+            })
+            .collect())
+    }
+}
+
+/// Host-facing warn wrapper preserving the historical call shape.
+pub async fn execute_warn_batch(
+    store: &PgModerationStore,
+    batch_id: i64,
+    chat_id: i64,
+    target_user_ids: &[i64],
+    actor_user_id: i64,
+    ttl: std::time::Duration,
+    reason: Option<&str>,
+) -> anyhow::Result<Vec<WarnOutcome>> {
+    let preparation = WarnPreparation {
+        batch_id,
+        chat_id,
+        target_user_ids: target_user_ids.to_vec(),
+        actor_user_id,
+        ttl,
+        reason: reason.map(str::to_string),
+    };
+    teloxide_moderation::execute_warn_batch(store, &preparation, target_user_ids)
+        .await
+        .map_err(anyhow::Error::from)
 }
 
 /// Host-facing revoke wrapper preserving the historical call shape.
