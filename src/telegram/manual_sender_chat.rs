@@ -189,8 +189,13 @@ pub(super) async fn handle_reconcile(
         .await?;
         return Ok(());
     };
-    let Some(actor) =
-        super::manual_moderation::authorize_actor(bot, msg.chat.id, actor.id, true).await
+    let Some(actor) = super::manual_moderation::authorize_actor(
+        bot,
+        msg.chat.id,
+        actor.id,
+        crate::features::permissions::ManualModerationKind::ConfirmChannelOperation,
+    )
+    .await
     else {
         super::manual_moderation::send_reply(
             bot,

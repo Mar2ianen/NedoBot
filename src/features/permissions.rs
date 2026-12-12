@@ -66,6 +66,44 @@ impl AuthenticatedSubject {
     }
 }
 
+/// Granular manual-moderation command kind for authorization (point 5:
+/// identity / Telegram rights / grants / scope stay separate; per-kind
+/// grants layer on top of this later without changing decide()'s
+/// current live-rights matrix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ManualModerationKind {
+    Warn,
+    Mute,
+    Ban,
+    Unmute,
+    Unban,
+    Unwarn,
+    Undo,
+    /// Read-only log queries (`/warns`, `/modlog`).
+    ReadLog,
+    /// `/channelops` manual confirmation (no Telegram effect, but
+    /// historically gated on restrict rights).
+    ConfirmChannelOperation,
+}
+
+impl ManualModerationKind {
+    /// Mirrors the pre-migration per-kind gate exactly: restrict rights
+    /// required for warn/mute/ban/unmute/unban/undo and channelops
+    /// confirmation; not for unwarn or read-only log queries.
+    pub fn requires_restrict_right(self) -> bool {
+        matches!(
+            self,
+            Self::Warn
+                | Self::Mute
+                | Self::Ban
+                | Self::Unmute
+                | Self::Unban
+                | Self::Undo
+                | Self::ConfirmChannelOperation
+        )
+    }
+}
+
 /// What is being attempted. Variants are added per migrated surface; the
 /// match in [`decide`] is exhaustive so new actions fail closed at
 /// compile time until their rule exists.
@@ -77,11 +115,10 @@ pub enum Action {
     DecideReport,
     /// Recording a not-spam label via `/notspam`.
     RecordNotSpam,
-    /// Manual moderation command requiring live actor/bot rights facts.
-    /// `requires_restrict_right` mirrors the pre-existing per-kind gate
-    /// (mute/ban/warn/unmute/unban/undo vs unwarn); per-kind granularity
-    /// is a later migration step.
-    ManualModerate { requires_restrict_right: bool },
+    /// Manual moderation command (granular per-kind action) requiring
+    /// live actor/bot rights facts; restrict-right requirement derives
+    /// from `kind` via `ManualModerationKind::requires_restrict_right`.
+    ManualModerate { kind: ManualModerationKind },
     /// Private-DM gateway access (pre-invocation gate): private chat +
     /// gateway enabled + allowlist membership. Deliberately independent
     /// of `ask_enabled`, matching the historical computation.
@@ -344,9 +381,8 @@ pub fn decide(
                 _ => deny(DenyReason::NotChatAdmin, facts.live_admin),
             }
         }
-        Action::ManualModerate {
-            requires_restrict_right,
-        } => {
+        Action::ManualModerate { kind } => {
+            let requires_restrict_right = kind.requires_restrict_right();
             // Owner/reviewer status deliberately does not bypass live
             // rights for manual moderation (pre-existing rule).
             if !facts.actor_privileged {
@@ -608,7 +644,11 @@ mod tests {
                 decide(
                     user(ADMIN),
                     Action::ManualModerate {
-                        requires_restrict_right: requires,
+                        kind: if requires {
+                            ManualModerationKind::Ban
+                        } else {
+                            ManualModerationKind::Unwarn
+                        },
                     },
                     &Resource::ManualModerationBatch,
                     &Scope::Chat { chat_id: -100 },
@@ -642,7 +682,7 @@ mod tests {
         let owner_decision = decide(
             user(OWNER),
             Action::ManualModerate {
-                requires_restrict_right: true,
+                kind: ManualModerationKind::Ban,
             },
             &Resource::ManualModerationBatch,
             &Scope::Chat { chat_id: -100 },
@@ -658,12 +698,52 @@ mod tests {
             }
         );
         assert_eq!(
+            decide_manual(true, false, true, true),
+            PolicyDecision::Deny {
+                reason: DenyReason::MissingActorRestrictRight,
+                evidence_unavailable: false,
+            }
+        );
+        assert_eq!(
             decide_manual(true, true, false, true),
             PolicyDecision::Deny {
                 reason: DenyReason::MissingBotRestrictRight,
                 evidence_unavailable: false,
             }
         );
+    }
+
+    #[test]
+    fn manual_kind_restrict_requirements_match_legacy_mapping() {
+        for (kind, expected) in [
+            (ManualModerationKind::Warn, true),
+            (ManualModerationKind::Mute, true),
+            (ManualModerationKind::Ban, true),
+            (ManualModerationKind::Unmute, true),
+            (ManualModerationKind::Unban, true),
+            (ManualModerationKind::Undo, true),
+            (ManualModerationKind::ConfirmChannelOperation, true),
+            (ManualModerationKind::Unwarn, false),
+            (ManualModerationKind::ReadLog, false),
+        ] {
+            assert_eq!(kind.requires_restrict_right(), expected, "{kind:?}");
+            // Behavioral spot-check through decide(): non-restrict kinds
+            // allow a privileged actor without restrict rights; restrict
+            // kinds deny the same facts.
+            let privileged_no_restrict = PolicyFacts {
+                actor_privileged: true,
+                ..manual_facts(true, false, false)
+            };
+            let allowed = decide(
+                user(ADMIN),
+                Action::ManualModerate { kind },
+                &Resource::ManualModerationBatch,
+                &Scope::Chat { chat_id: -100 },
+                &privileged_no_restrict,
+            )
+            .is_allow();
+            assert_eq!(allowed, !expected, "{kind:?}");
+        }
     }
 
     fn ask_facts(ask: AskFacts<'static>) -> PolicyFacts<'static> {
@@ -978,10 +1058,10 @@ mod tests {
             Action::DecideReport,
             Action::RecordNotSpam,
             Action::ManualModerate {
-                requires_restrict_right: true,
+                kind: ManualModerationKind::Ban,
             },
             Action::ManualModerate {
-                requires_restrict_right: false,
+                kind: ManualModerationKind::Unwarn,
             },
             Action::PrivateGatewayAccess,
             Action::AskChatGateway,
@@ -1105,7 +1185,7 @@ mod tests {
             Action::DecideSpamReview,
             Action::AskCommand,
             Action::ManualModerate {
-                requires_restrict_right: true,
+                kind: ManualModerationKind::Ban,
             },
         ] {
             assert!(
