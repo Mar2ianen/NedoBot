@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 use teloxide::prelude::*;
 
-use crate::telegram::html::{Html, bold, code, lines, paragraphs};
+use crate::telegram::html::{Html, bold, lines, paragraphs};
 use crate::telegram::service_messages::{self, MessageAudience};
 
 pub async fn send_memory_notes(
@@ -38,7 +38,7 @@ pub async fn send_memory_notes(
             lines([
                 bold(format!("Пост {source_message_id}")),
                 Html::text(summary.unwrap_or_else(|| "Без RAG-карточки".to_string())),
-                code(format!("{} · {}", status, entities.join(", "))),
+                Html::text(status_line(&status, &entities)),
             ])
         },
     ))
@@ -47,4 +47,60 @@ pub async fn send_memory_notes(
     service_messages::send_html(bot, chat_id, text, audience).await?;
 
     Ok(())
+}
+
+/// D17: внутреннее имя статуса (pending/processing/…) не показываем
+/// пользователю как есть — только человекочитаемую подпись. Неизвестные
+/// значения не протекают в вывод.
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "ready" => "готово",
+        "pending" => "в очереди",
+        "processing" => "обрабатывается",
+        "retry" => "ждёт повторной обработки",
+        "failed" => "не удалось обработать",
+        "ignored" => "пропущено",
+        _ => "статус неизвестен",
+    }
+}
+
+fn status_line(status: &str, entities: &[String]) -> String {
+    let label = status_label(status);
+    if entities.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} · {}", entities.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{status_label, status_line};
+
+    #[test]
+    fn status_labels_are_human_readable_and_closed() {
+        for (raw, label) in [
+            ("ready", "готово"),
+            ("pending", "в очереди"),
+            ("processing", "обрабатывается"),
+            ("retry", "ждёт повторной обработки"),
+            ("failed", "не удалось обработать"),
+            ("ignored", "пропущено"),
+        ] {
+            assert_eq!(status_label(raw), label);
+            assert!(!label.contains(['_', '{', '}']), "{label}");
+        }
+        assert_eq!(status_label("http_503"), "статус неизвестен");
+        assert_eq!(status_label(""), "статус неизвестен");
+    }
+
+    #[test]
+    fn status_line_joins_entities_only_when_present() {
+        assert_eq!(status_line("ready", &[]), "готово");
+        assert_eq!(
+            status_line("ready", &["a".to_string(), "b".to_string()]),
+            "готово · a, b"
+        );
+        assert_eq!(status_line("weird", &[]), "статус неизвестен");
+    }
 }

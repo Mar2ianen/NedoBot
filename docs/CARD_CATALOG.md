@@ -57,7 +57,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 | `/ping [full\|probe]` | `telegram/ping.rs` | Rich HTML edit-in-place | contains | Статусы английские; detail только owner-DM; «неизвестно ≠ healthy» запинено. |
 | `/db` | `read_only.rs` | HTML «PostgreSQL: OK» | none | Скрыта из help. |
 | Приветствия/прощания | `features/member_greetings.rs` | HTML по шаблону оператора | none | Имя — plain text, не ссылка. |
-| `/memory` | `features/memory/report.rs` | HTML | none | **D17**: внутренний `status`/entities видны в `<code>` — сырой код против §3. |
+| `/memory` | `features/memory/report.rs` | HTML | none | |
 | `/qr` | `features/qr_url.rs` | plain via `send_entities(…, [])` | contains | |
 | `/emoji`, `/emoji_ids` | `telegram/custom_emoji.rs` | typed entities / plain | contains | Fallback-подписи только при разрешённой metadata. |
 | `/format_test` | `command_handler.rs` | HTML (тот же comment renderer) | none | Пропуск — литерал. |
@@ -76,7 +76,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 ## Backlog (в порядке ценности для корректности контракта)
 
 1. ~~**D1**: вынести метрики stats из renderer в DTO~~ — сделано (`derived_metrics()` в модели).
-2. **D17**: убрать raw status/debug из `/memory`. (D10, D18 — сделано.)
+2. ~~D17~~ — сделано (человекочитаемые статусы в `/memory`).
 3. **D15/D16**: кликабельное имя цели и человеческие подписи в ручной модерации (один helper вместо трёх).
 4. **D6/D11**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); остались ручные форматы в plain-text log-строках ручной модерации (`manual_moderation.rs`, `manual_sender_chat.rs`) — отдельный срез с экранированием.
 5. ~~Golden-фикстуры: userstats (Rich+HTML, вариант unknown_restriction), stats_day (фиксированный `TimeContext`), report escaping-вариант (`<>&"` в причине/цитате/bio), topword~~ — сделано.
