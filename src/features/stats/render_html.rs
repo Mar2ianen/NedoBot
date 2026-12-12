@@ -237,7 +237,7 @@ pub fn chat_stats(
                 .map(|row| {
                     format!(
                         "{}: <b>{}</b> {}, {} {}, {} {}, {} {}",
-                        row.user.linked_with_known_badges(),
+                        row.user.linked_with_known_badges(row.username.as_deref()),
                         row.messages,
                         strings.messages_unit_short,
                         row.replies,
@@ -312,7 +312,7 @@ pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
         report.push_str(&format!(
             "{}. {}: <b>{}</b> {}",
             index + 1,
-            row.user.linked_with_known_badges(),
+            row.user.linked_with_known_badges(row.username.as_deref()),
             row.occurrences,
             strings.word_occurrences,
         ));
@@ -333,7 +333,7 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
         report.push_str(&format!(
             "\n{}. {}: <b>{}</b> {}, {} {}, {} {} ({} {}), {} {}, {} {}",
             index + 1,
-            row.user.linked_with_known_badges(),
+            row.user.linked_with_known_badges(row.username.as_deref()),
             row.activity.messages,
             strings.messages_unit_short,
             row.activity.replies,
@@ -587,7 +587,10 @@ pub fn user_stats(
     };
     // D4: один заголовок — кликабельное имя (как Rich <h1>), без дубля
     // «Статистика пользователя» перед ним (CARD_STYLE §2).
-    let mut report = format!("{}\n", data.user.linked_with_badges());
+    let mut report = format!(
+        "{}\n",
+        data.user.linked_with_badges(data.username.as_deref())
+    );
     report.push_str(&head.emit_html());
     report.push_str("\n\n");
     report.push_str(&activity.emit_html());

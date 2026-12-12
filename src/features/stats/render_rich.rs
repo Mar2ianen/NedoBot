@@ -639,15 +639,11 @@ fn bold_num(value: i64) -> String {
     format!("<strong>{value}</strong>")
 }
 fn user_link(username: &Option<String>, user_id: i64, display_name: &str) -> String {
-    let username = username
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.trim_start_matches('@'));
-    let url = username
-        .map(|username| format!("https://t.me/{username}"))
-        .unwrap_or_else(|| format!("tg://user?id={user_id}"));
-    Html::link(display_name, url).into_string()
+    Html::link(
+        display_name,
+        crate::features::stats::types::profile_url_for(user_id, username.as_deref()),
+    )
+    .into_string()
 }
 fn linked_message(
     chat_id: i64,
@@ -918,8 +914,8 @@ mod tests {
             include_str!("fixtures/userstats.html.golden.txt"),
         );
 
-        // D5 pin (documented divergence, not blessed as correct): Rich
-        // prefers the t.me username link, HTML always uses tg://user?id=.
+        // D5 fixed: both dialects share profile_url_for — a valid username
+        // links to t.me, otherwise the tg:// deep link is used.
         let mut named = golden_user_stats();
         named.username = Some("artem".to_string());
         let rich_named = user_stats(Some(&named), None, -1001, &test_time(), &strings);
@@ -931,8 +927,8 @@ mod tests {
             &strings,
         );
         assert!(rich_named.contains("https://t.me/artem"), "{rich_named}");
-        assert!(html_named.contains("tg://user?id=7"), "{html_named}");
-        assert!(!html_named.contains("https://t.me/artem"), "{html_named}");
+        assert!(html_named.contains("https://t.me/artem"), "{html_named}");
+        assert!(!html_named.contains("tg://user?id=7"), "{html_named}");
 
         // Unknown restriction renders the explicit unknown-measure text
         // in both dialects (never "no restrictions").
@@ -1102,5 +1098,16 @@ mod tests {
             rich.contains(r#"<a href="https://t.me/c/1/55">#55</a>"#),
             "{rich}"
         );
+    }
+    #[test]
+    fn profile_url_for_validates_usernames() {
+        use crate::features::stats::types::profile_url_for;
+        assert_eq!(profile_url_for(7, Some("artem")), "https://t.me/artem");
+        assert_eq!(profile_url_for(7, Some(" @artem ")), "https://t.me/artem");
+        assert_eq!(profile_url_for(7, Some("art")), "tg://user?id=7");
+        assert_eq!(profile_url_for(7, Some("bad/name")), "tg://user?id=7");
+        assert_eq!(profile_url_for(7, Some("bad name")), "tg://user?id=7");
+        assert_eq!(profile_url_for(7, None), "tg://user?id=7");
+        assert_eq!(profile_url_for(7, Some("")), "tg://user?id=7");
     }
 }
