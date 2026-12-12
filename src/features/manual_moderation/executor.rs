@@ -10,9 +10,9 @@ use super::repo::{self, ActionPreparation};
 use super::types::SanctionKind;
 
 pub use teloxide_moderation::{
-    EffectOutcome, ModerationStore, PreparedRevoke, RecordedWarning, RevokeOutcome,
-    RevokePreparation, RevokeStore, TargetOutcome, TelegramEffectPort, WarnOutcome,
-    WarnPreparation, WarnStore,
+    ClaimedUndo, EffectOutcome, ModerationStore, PreparedRevoke, PreviousAction, RecordedWarning,
+    RevokeOutcome, RevokePreparation, RevokeStore, TargetOutcome, TelegramEffectPort,
+    UndoExecutionOutcome, UndoStore, WarnOutcome, WarnPreparation, WarnStore,
 };
 
 /// PostgreSQL store adapter over the existing repo functions.
@@ -192,6 +192,77 @@ pub async fn execute_warn_batch(
     teloxide_moderation::execute_warn_batch(store, &preparation, target_user_ids)
         .await
         .map_err(anyhow::Error::from)
+}
+
+#[async_trait]
+impl UndoStore for PgModerationStore {
+    async fn previous_action(
+        &self,
+        action_id: i64,
+    ) -> Result<Option<PreviousAction>, teloxide_moderation::Error> {
+        let previous = repo::undo_previous_action(&self.pool, action_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))?;
+        Ok(previous.map(|action| PreviousAction {
+            action: action.action,
+            expires_at: action.expires_at,
+        }))
+    }
+
+    async fn start_undo(
+        &self,
+        undo_batch_id: i64,
+        action_id: i64,
+    ) -> Result<bool, teloxide_moderation::Error> {
+        repo::start_undo_operation(&self.pool, undo_batch_id, action_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+
+    async fn finish_undo(
+        &self,
+        undo_batch_id: i64,
+        action_id: i64,
+        actor_user_id: i64,
+        succeeded: bool,
+        unknown: bool,
+        reapply: bool,
+    ) -> Result<(), teloxide_moderation::Error> {
+        repo::finish_undo(
+            &self.pool,
+            undo_batch_id,
+            action_id,
+            actor_user_id,
+            succeeded,
+            unknown,
+            reapply,
+        )
+        .await
+        .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+}
+
+/// Host-facing undo execution wrapper preserving the historical call
+/// shape (claimed entries only; claiming stays in the repo).
+pub async fn execute_undo_claimed<T>(
+    store: &PgModerationStore,
+    telegram: &T,
+    undo_batch_id: i64,
+    actor_user_id: i64,
+    claimed: &[ClaimedUndo],
+) -> anyhow::Result<Vec<UndoExecutionOutcome>>
+where
+    T: TelegramEffectPort,
+{
+    teloxide_moderation::execute_undo_claimed(
+        store,
+        telegram,
+        undo_batch_id,
+        actor_user_id,
+        claimed,
+    )
+    .await
+    .map_err(anyhow::Error::from)
 }
 
 /// Host-facing revoke wrapper preserving the historical call shape.

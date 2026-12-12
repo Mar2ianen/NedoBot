@@ -60,6 +60,19 @@ impl TelegramEffectPort for TeloxideRestrictionPort<'_> {
             .unwrap_or_else(|error| classify_telegram_error(&error))
     }
 
+    async fn reapply_restriction(
+        &self,
+        target_user_id: i64,
+        action: &str,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> EffectOutcome {
+        if action == "ban" {
+            self.apply_ban(target_user_id, expires_at).await
+        } else {
+            self.apply_mute(target_user_id, expires_at).await
+        }
+    }
+
     async fn clear_restriction(&self, target_user_id: i64, action: &str) -> EffectOutcome {
         // Этот порт не несёт chat-default прав для mute-снятия: revoke-путь
         // использует выделенный адаптер с default_permissions. Для ban

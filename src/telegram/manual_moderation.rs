@@ -1084,6 +1084,57 @@ impl crate::features::manual_moderation::TelegramEffectPort for RevokeEffectPort
         .await
     }
 
+    async fn restore_restriction(
+        &self,
+        target_user_id: i64,
+        current_action: &str,
+        previous: Option<&crate::features::manual_moderation::PreviousAction>,
+    ) -> crate::features::manual_moderation::EffectOutcome {
+        use crate::features::manual_moderation::EffectOutcome;
+        let previous = previous.map(|prev| (prev.action.as_str(), prev.expires_at));
+        match restore_action(
+            self.bot,
+            self.chat_id,
+            target_user_id,
+            current_action,
+            previous,
+            self.default_permissions.clone(),
+        )
+        .await
+        {
+            Ok(()) => EffectOutcome::Applied,
+            Err(true) => EffectOutcome::Unknown,
+            Err(false) => EffectOutcome::Rejected,
+        }
+    }
+
+    async fn reapply_restriction(
+        &self,
+        target_user_id: i64,
+        action: &str,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> crate::features::manual_moderation::EffectOutcome {
+        let inner = crate::telegram::restriction_port::TeloxideRestrictionPort::new(
+            self.bot.inner(),
+            self.chat_id,
+        );
+        if action == "ban" {
+            crate::features::manual_moderation::TelegramEffectPort::apply_ban(
+                &inner,
+                target_user_id,
+                expires_at,
+            )
+            .await
+        } else {
+            crate::features::manual_moderation::TelegramEffectPort::apply_mute(
+                &inner,
+                target_user_id,
+                expires_at,
+            )
+            .await
+        }
+    }
+
     async fn clear_restriction(
         &self,
         target_user_id: i64,
@@ -1426,79 +1477,74 @@ async fn undo_latest_batch(
             )),
             claim @ (UndoClaim::RestrictionClaimed | UndoClaim::RestrictionReapplyClaimed) => {
                 let reapply = claim == UndoClaim::RestrictionReapplyClaimed;
-                let previous = if reapply {
-                    None
-                } else {
-                    manual_moderation::undo_previous_action(pool, action.id).await?
-                };
-                if !manual_moderation::start_undo_operation(pool, undo_batch_id, action.id).await? {
-                    outcomes.push(OutcomeLine::person_suffix(
-                        action.target_user_id,
-                        None,
-                        " — отмена уже запущена другим обработчиком".to_string(),
-                    ));
-                    continue;
-                }
-                let result = if reapply {
-                    reapply_action(bot, chat_id, &action)
-                        .await
-                        .map_err(|error| telegram_outcome_unknown(&error))
-                } else {
-                    restore_action(
-                        bot,
-                        chat_id,
-                        &action,
-                        previous.as_ref(),
-                        default_permissions.clone(),
-                    )
-                    .await
-                };
-                let success = result.is_ok();
-                let unknown = result.as_ref().is_err_and(|unknown| *unknown);
-                manual_moderation::finish_undo(
-                    pool,
-                    undo_batch_id,
-                    action.id,
-                    actor_id,
-                    success,
-                    unknown,
+                let claimed = crate::features::manual_moderation::ClaimedUndo {
+                    action_id: action.id,
+                    user_id: action.target_user_id,
+                    action: action.action.clone(),
+                    expires_at: action.expires_at,
                     reapply,
+                };
+                let undo_store = manual_moderation::PgModerationStore::new(pool.clone());
+                let undo_telegram = RevokeEffectPort {
+                    bot,
+                    chat_id,
+                    default_permissions: default_permissions.clone(),
+                };
+                let executed = manual_moderation::execute_undo_claimed(
+                    &undo_store,
+                    &undo_telegram,
+                    undo_batch_id,
+                    actor_id,
+                    std::slice::from_ref(&claimed),
                 )
                 .await?;
-                outcomes.push(OutcomeLine::person_suffix(
-                    action.target_user_id,
-                    None,
-                    format!(
+                let suffix = match &executed[0] {
+                    manual_moderation::UndoExecutionOutcome::AlreadyRunning { .. } => {
+                        " — отмена уже запущена другим обработчиком".to_string()
+                    }
+                    manual_moderation::UndoExecutionOutcome::Restored {
+                        previous_action, ..
+                    } => format!(
                         " — {}",
-                        if success {
-                            if reapply {
-                                if action.action == "ban" {
-                                    "бан восстановлен"
+                        previous_action.as_deref().map_or(
+                            "ограничение снято",
+                            |old| {
+                                if old == "ban" {
+                                    "предыдущий бан восстановлен"
                                 } else {
-                                    "мут восстановлен"
+                                    "предыдущий mute восстановлен"
                                 }
-                            } else {
-                                previous.as_ref().map_or(
-                                    "ограничение снято",
-                                    |old| {
-                                        if old.action == "ban" {
-                                            "предыдущий бан восстановлен"
-                                        } else {
-                                            "предыдущий mute восстановлен"
-                                        }
-                                    },
-                                )
                             }
-                        } else if unknown {
-                            "результат Telegram неизвестен"
-                        } else {
-                            if reapply {
+                        )
+                    ),
+                    manual_moderation::UndoExecutionOutcome::Reapplied { action, .. } => {
+                        format!(
+                            " — {}",
+                            if action == "ban" {
+                                "бан восстановлен"
+                            } else {
+                                "мут восстановлен"
+                            }
+                        )
+                    }
+                    manual_moderation::UndoExecutionOutcome::Rejected { reapply, .. } => {
+                        format!(
+                            " — {}",
+                            if *reapply {
                                 "Telegram отклонил восстановление"
                             } else {
                                 "Telegram отклонил отмену"
                             }
-                        }
-                    ),
+                        )
+                    }
+                    manual_moderation::UndoExecutionOutcome::Unknown { .. } => {
+                        " — результат Telegram неизвестен".to_string()
+                    }
+                };
+                outcomes.push(OutcomeLine::person_suffix(
+                    action.target_user_id,
+                    None,
+                    suffix,
                 ));
             }
         }
@@ -1539,57 +1585,28 @@ async fn clear_restriction(
     }
 }
 
-async fn reapply_action(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    action: &ActionRecord,
-) -> Result<(), teloxide::RequestError> {
-    if action.action == "ban" {
-        crate::telegram::restriction_port::apply_ban(
-            bot.inner(),
-            chat_id,
-            action.target_user_id,
-            action.expires_at,
-        )
-        .await
-    } else {
-        crate::telegram::restriction_port::apply_mute(
-            bot.inner(),
-            chat_id,
-            action.target_user_id,
-            action.expires_at,
-        )
-        .await
-    }
-}
-
 async fn restore_action(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
-    current: &ActionRecord,
-    previous: Option<&ActionRecord>,
+    user_id: i64,
+    current_action: &str,
+    previous: Option<(&str, Option<chrono::DateTime<Utc>>)>,
     default_permissions: Option<ChatPermissions>,
 ) -> Result<(), bool> {
-    let Some(previous) = previous else {
-        return clear_restriction(
-            bot,
-            chat_id,
-            current.target_user_id,
-            &current.action,
-            default_permissions,
-        )
-        .await
-        .map_err(|error| telegram_outcome_unknown(&error));
+    let Some((previous_action, previous_expires_at)) = previous else {
+        return clear_restriction(bot, chat_id, user_id, current_action, default_permissions)
+            .await
+            .map_err(|error| telegram_outcome_unknown(&error));
     };
-    if current.action == "ban" && previous.action != "ban" {
-        bot.unban_chat_member(chat_id, UserId(current.target_user_id as u64))
+    if current_action == "ban" && previous_action != "ban" {
+        bot.unban_chat_member(chat_id, UserId(user_id as u64))
             .only_if_banned(true)
             .await
             .map_err(|error| telegram_outcome_unknown(&error))?;
     }
-    if previous.action == "ban" {
-        let request = bot.ban_chat_member(chat_id, UserId(current.target_user_id as u64));
-        match previous.expires_at {
+    if previous_action == "ban" {
+        let request = bot.ban_chat_member(chat_id, UserId(user_id as u64));
+        match previous_expires_at {
             Some(expires_at) => request
                 .until_date(
                     crate::telegram::restriction_port::safe_telegram_until_date(expires_at)
@@ -1604,22 +1621,18 @@ async fn restore_action(
                 .map_err(|error| telegram_outcome_unknown(&error)),
         }
     } else {
-        bot.restrict_chat_member(
-            chat_id,
-            UserId(current.target_user_id as u64),
-            ChatPermissions::empty(),
-        )
-        .use_independent_chat_permissions(true)
-        .until_date(
-            crate::telegram::restriction_port::safe_telegram_until_date(
-                previous.expires_at.ok_or(true)?,
+        bot.restrict_chat_member(chat_id, UserId(user_id as u64), ChatPermissions::empty())
+            .use_independent_chat_permissions(true)
+            .until_date(
+                crate::telegram::restriction_port::safe_telegram_until_date(
+                    previous_expires_at.ok_or(true)?,
+                )
+                .map_err(|_| true)?,
             )
-            .map_err(|_| true)?,
-        )
-        .await
-        .map(|_| ())
-        // A failed restore after unbanning has already changed Telegram state.
-        .map_err(|_| true)
+            .await
+            .map(|_| ())
+            // A failed restore after unbanning has already changed Telegram state.
+            .map_err(|_| true)
     }
 }
 
