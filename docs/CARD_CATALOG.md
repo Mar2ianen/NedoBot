@@ -78,7 +78,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 1. ~~**D1**: вынести метрики stats из renderer в DTO~~ — сделано (`derived_metrics()` в модели).
 2. ~~D17~~ — сделано (человекочитаемые статусы в `/memory`).
 3. **D15/D16**: кликабельное имя цели и человеческие подписи в ручной модерации (один helper вместо трёх).
-4. **D6**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); остались ручные форматы в plain-text log-строках ручной модерации (`manual_moderation.rs`, `manual_sender_chat.rs`) — отдельный срез с экранированием. (D11 compact_json — сделано.)
+4. **D6**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); остался ручной формат в plain-text log-строках ручной модерации (`manual_moderation.rs` format_action; результат батча хранится как plain text и переигрывается — нужен structured-outcome срез вместе с D15); в `/channelops` дата уже native tg-time. (D11 compact_json — сделано.)
 5. ~~Golden-фикстуры: userstats (Rich+HTML, вариант unknown_restriction), stats_day (фиксированный `TimeContext`), report escaping-вариант (`<>&"` в причине/цитате/bio), topword~~ — сделано.
 6. Один `Section`-путь для Rich user_stats/top_* (сейчас голые таблицы мимо `document.rs`).
 
