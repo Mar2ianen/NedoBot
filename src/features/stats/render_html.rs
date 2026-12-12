@@ -359,9 +359,7 @@ pub(super) fn user_or_message_link(
 ) -> String {
     let url = username
         .as_deref()
-        .map(str::trim)
-        .map(|value| value.trim_start_matches('@'))
-        .filter(|value| !value.is_empty())
+        .and_then(crate::features::stats::types::valid_telegram_username)
         .map(|username| format!("https://t.me/{username}"))
         .unwrap_or_else(|| message_url(chat_id, message_id));
     Html::link(display_name, url).into_string()
@@ -822,5 +820,22 @@ mod tests {
         assert!(!en.contains("Нет данных"), "{en}");
         let ru = ranked_users(&data, "Title", &StatsStrings::russian());
         assert!(ru.contains("Нет данных."), "{ru}");
+    }
+    #[test]
+    fn user_or_message_link_validates_username() {
+        let valid = user_or_message_link(&Some("@artem".to_string()), "Имя", -1001, 55);
+        assert!(
+            valid.contains(r#"<a href="https://t.me/artem">Имя</a>"#),
+            "{valid}"
+        );
+        for raw in ["bad/name", "ab", "", "bad name"] {
+            let fallback = user_or_message_link(&Some(raw.to_string()), "Имя", -1001, 55);
+            assert!(
+                fallback.contains(r#"<a href="https://t.me/c/1/55">Имя</a>"#),
+                "{raw}: {fallback}"
+            );
+        }
+        let anonymous = user_or_message_link(&None, "Имя", -1001, 55);
+        assert!(anonymous.contains("https://t.me/c/1/55"), "{anonymous}");
     }
 }

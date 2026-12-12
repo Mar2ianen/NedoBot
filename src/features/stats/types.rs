@@ -302,18 +302,17 @@ pub struct UserPresentation {
 
 /// Канонический URL профиля пользователя: валидный Telegram username —
 /// https://t.me/<name>, иначе глубокая ссылка tg://user?id= (D5).
+pub fn valid_telegram_username(username: &str) -> Option<&str> {
+    let normalized = username.trim().trim_start_matches('@');
+    let valid = (5..=32).contains(&normalized.len())
+        && normalized
+            .bytes()
+            .all(|character| character.is_ascii_alphanumeric() || character == b'_');
+    valid.then_some(normalized)
+}
+
 pub fn profile_url_for(user_id: i64, username: Option<&str>) -> String {
-    let normalized = username
-        .map(str::trim)
-        .map(|value| value.trim_start_matches('@'))
-        .filter(|value| !value.is_empty());
-    let valid = normalized.filter(|name| {
-        (5..=32).contains(&name.len())
-            && name
-                .bytes()
-                .all(|character| character.is_ascii_alphanumeric() || character == b'_')
-    });
-    valid.map_or_else(
+    username.and_then(valid_telegram_username).map_or_else(
         || format!("tg://user?id={user_id}"),
         |name| format!("https://t.me/{name}"),
     )
