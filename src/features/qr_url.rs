@@ -51,6 +51,19 @@ enum QrDownloadError {
 }
 
 impl QrDownloadError {
+    /// Человекочитаемая причина для пользователя команды /qr: без debug-имён
+    /// внутренних вариантов (D18). Диагностика остаётся в логах через
+    /// `worker_reason`.
+    fn user_text(self) -> &'static str {
+        match self {
+            Self::TelegramApi => "Telegram не отдал файл изображения.",
+            Self::Download => "Не удалось скачать изображение.",
+            Self::FileTooLarge => "Изображение превышает допустимый размер.",
+            Self::DecoderJoin => "Сканер временно недоступен; повторите позже.",
+            Self::Decode => "Не удалось обработать изображение.",
+        }
+    }
+
     fn worker_reason(self) -> &'static str {
         match self {
             Self::TelegramApi => "telegram_api",
@@ -235,10 +248,16 @@ pub async fn handle_qr_command(
         }
         Ok(Err(error)) => {
             drop(download_slot);
+            tracing::warn!(
+                chat_id = command.chat.id.0,
+                message_id = target.id.0,
+                reason = error.worker_reason(),
+                "QR command scan failed"
+            );
             send_qr_status(
                 bot,
                 command,
-                format!("QR не удалось прочитать ({error:?})."),
+                format!("QR не удалось прочитать: {}", error.user_text()),
                 audience,
             )
             .await?;
@@ -1148,5 +1167,32 @@ mod tests {
         .expect("CPU slot should be released when blocking work completes")
         .expect("second decoder task should join");
         assert_eq!(next, 42);
+    }
+    #[test]
+    fn qr_error_user_texts_hide_debug_variant_names() {
+        use super::QrDownloadError;
+        for (error, text) in [
+            (
+                QrDownloadError::TelegramApi,
+                "Telegram не отдал файл изображения.",
+            ),
+            (QrDownloadError::Download, "Не удалось скачать изображение."),
+            (
+                QrDownloadError::FileTooLarge,
+                "Изображение превышает допустимый размер.",
+            ),
+            (
+                QrDownloadError::DecoderJoin,
+                "Сканер временно недоступен; повторите позже.",
+            ),
+            (
+                QrDownloadError::Decode,
+                "Не удалось обработать изображение.",
+            ),
+        ] {
+            assert_eq!(error.user_text(), text);
+            assert!(!text.contains("QrDownloadError"), "{text}");
+            assert!(!text.contains(['(', ')']), "{text}");
+        }
     }
 }
