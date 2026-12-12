@@ -327,11 +327,16 @@ fn profile_summary(card: &ReportCard) -> String {
     }
 }
 
+fn count_or_no_data(value: Option<i64>) -> String {
+    value.map_or_else(|| "нет данных".to_owned(), |value| value.to_string())
+}
+
 fn activity_summary(card: &ReportCard, time: &TimeContext) -> String {
-    let messages = card.message_count.unwrap_or(0);
-    let replies = card.reply_count.unwrap_or(0);
-    let links = card.link_count.unwrap_or(0);
-    let media = card.media_count.unwrap_or(0);
+    // D10: неизвестный счётчик (None) не является измеренным нулём.
+    let messages = count_or_no_data(card.message_count);
+    let replies = count_or_no_data(card.reply_count);
+    let links = count_or_no_data(card.link_count);
+    let media = count_or_no_data(card.media_count);
     format!(
         "сообщений: {messages}, ответов: {replies}, ссылок: {links}, медиа: {media}; первое появление: {}; последнее сообщение: {}; статус наблюдался: {}",
         card.first_seen_at
@@ -917,5 +922,18 @@ mod tests {
             rich,
             include_str!("fixtures/report_escaping.rich.json.golden.txt")
         );
+    }
+    #[test]
+    fn activity_summary_distinguishes_unknown_counts_from_zero() {
+        let mut card = card();
+        card.message_count = None;
+        card.reply_count = Some(0);
+        card.link_count = None;
+        card.media_count = Some(4);
+        let summary = activity_summary(&card, &test_time());
+        assert!(summary.contains("сообщений: нет данных"), "{summary}");
+        assert!(summary.contains("ответов: 0"), "{summary}");
+        assert!(summary.contains("ссылок: нет данных"), "{summary}");
+        assert!(summary.contains("медиа: 4"), "{summary}");
     }
 }
