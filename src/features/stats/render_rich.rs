@@ -270,7 +270,7 @@ pub fn chat_stats(
         )
     };
     format!(
-        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details>",
         strings.report_title,
         escape_html(strings.period_title(data.period)),
         strings.details_summary,
@@ -281,7 +281,6 @@ pub fn chat_stats(
         top_users,
         strings.details_bot_comments,
         comments,
-        strings.footer_tables,
     )
 }
 
@@ -341,7 +340,7 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
         })
         .collect::<Vec<_>>();
     format!(
-        "<h1>{title}</h1><p>{}; {}; {}</p>{}<details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+        "<h1>{title}</h1><p>{}; {}; {}</p>{}<details><summary>{}</summary>{}</details>",
         strings.all_time,
         strings.latest_snapshot,
         strings.ranked_scope,
@@ -364,7 +363,6 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
             ],
             &details
         ),
-        strings.footer_clickable,
     )
 }
 
@@ -412,7 +410,7 @@ pub fn top_reacted(
         })
         .collect::<Vec<_>>();
     format!(
-        "<h1>{}</h1><p>{}</p>{}<details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+        "<h1>{}</h1><p>{}</p>{}<details><summary>{}</summary>{}</details>",
         strings.top_reactions_short,
         strings.latest_snapshot,
         table(
@@ -429,7 +427,6 @@ pub fn top_reacted(
             &[strings.col_number, strings.col_link, strings.col_text],
             &previews
         ),
-        strings.footer_compact,
     )
 }
 
