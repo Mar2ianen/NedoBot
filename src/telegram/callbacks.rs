@@ -174,8 +174,23 @@ async fn handle_spam_review_callback(
             bot.answer_callback_query(query.id.clone())
                 .text(text)
                 .await?;
+            // D14 (CARD_STYLE §6): карточку обновляем, а не удаляем —
+            // решение видно в истории, кнопки решения убраны. Решение
+            // уже сохранено в БД, поэтому ошибка правки не роняет handler.
             if let Some(message) = query.regular_message() {
-                bot.delete_message(message.chat.id, message.id).await?;
+                use teloxide::{payloads::EditMessageTextSetters, types::InlineKeyboardMarkup};
+                let edited = format!("Решение по спам-ревью #{request_id}: {text}");
+                if let Err(err) = bot
+                    .edit_message_text(message.chat.id, message.id, edited)
+                    .reply_markup(InlineKeyboardMarkup::default())
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        request_id,
+                        "failed to update spam review card after decision"
+                    );
+                }
             }
         }
         Ok(None) => {
