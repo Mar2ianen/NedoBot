@@ -864,7 +864,8 @@ async fn apply_batch_restriction(
     // Execution itself goes through the shared moderation executor; this
     // adapter only formats its per-target outcomes.
     let store = manual_moderation::PgModerationStore::new(pool.clone());
-    let telegram = TeloxideRestrictionPort { bot, chat_id };
+    let telegram =
+        crate::telegram::restriction_port::TeloxideRestrictionPort::new(bot.inner(), chat_id);
     // Automatic escalation is always a restrict (auto_mute), even if a
     // future caller passes kind=Ban with automatic=true; the historical
     // Ban+automatic combination is unreachable from current callers.
@@ -1338,81 +1339,6 @@ async fn undo_latest_batch(
 /// Error classification lives exactly here (single point for sanctions):
 /// network/invalid-JSON transport failures are `Unknown`, everything
 /// else (including local validation errors) is a definitive `Rejected`.
-pub(super) fn classify_telegram_error(
-    error: &teloxide::RequestError,
-) -> manual_moderation::EffectOutcome {
-    match error {
-        teloxide::RequestError::Network(_) | teloxide::RequestError::InvalidJson { .. } => {
-            manual_moderation::EffectOutcome::Unknown
-        }
-        _ => manual_moderation::EffectOutcome::Rejected,
-    }
-}
-
-struct TeloxideRestrictionPort<'a> {
-    bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-}
-
-#[async_trait::async_trait]
-impl manual_moderation::TelegramEffectPort for TeloxideRestrictionPort<'_> {
-    async fn apply_mute(
-        &self,
-        target_user_id: i64,
-        expires_at: Option<chrono::DateTime<Utc>>,
-    ) -> manual_moderation::EffectOutcome {
-        apply_mute(self.bot, self.chat_id, target_user_id, expires_at)
-            .await
-            .map(|_| manual_moderation::EffectOutcome::Applied)
-            .unwrap_or_else(|error| classify_telegram_error(&error))
-    }
-
-    async fn apply_ban(
-        &self,
-        target_user_id: i64,
-        expires_at: Option<chrono::DateTime<Utc>>,
-    ) -> manual_moderation::EffectOutcome {
-        apply_ban(self.bot, self.chat_id, target_user_id, expires_at)
-            .await
-            .map(|_| manual_moderation::EffectOutcome::Applied)
-            .unwrap_or_else(|error| classify_telegram_error(&error))
-    }
-}
-
-async fn apply_mute(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    user_id: i64,
-    expires_at: Option<chrono::DateTime<Utc>>,
-) -> Result<(), teloxide::RequestError> {
-    let request = bot
-        .restrict_chat_member(chat_id, UserId(user_id as u64), ChatPermissions::empty())
-        .use_independent_chat_permissions(true);
-    match expires_at {
-        Some(expires_at) => request
-            .until_date(safe_telegram_until_date(expires_at)?)
-            .await
-            .map(|_| ()),
-        None => request.await.map(|_| ()),
-    }
-}
-
-async fn apply_ban(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    user_id: i64,
-    expires_at: Option<chrono::DateTime<Utc>>,
-) -> Result<(), teloxide::RequestError> {
-    let request = bot.ban_chat_member(chat_id, UserId(user_id as u64));
-    match expires_at {
-        Some(expires_at) => request
-            .until_date(safe_telegram_until_date(expires_at)?)
-            .await
-            .map(|_| ()),
-        None => request.await.map(|_| ()),
-    }
-}
-
 async fn clear_restriction(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
@@ -1444,9 +1370,21 @@ async fn reapply_action(
     action: &ActionRecord,
 ) -> Result<(), teloxide::RequestError> {
     if action.action == "ban" {
-        apply_ban(bot, chat_id, action.target_user_id, action.expires_at).await
+        crate::telegram::restriction_port::apply_ban(
+            bot.inner(),
+            chat_id,
+            action.target_user_id,
+            action.expires_at,
+        )
+        .await
     } else {
-        apply_mute(bot, chat_id, action.target_user_id, action.expires_at).await
+        crate::telegram::restriction_port::apply_mute(
+            bot.inner(),
+            chat_id,
+            action.target_user_id,
+            action.expires_at,
+        )
+        .await
     }
 }
 
@@ -1478,7 +1416,10 @@ async fn restore_action(
         let request = bot.ban_chat_member(chat_id, UserId(current.target_user_id as u64));
         match previous.expires_at {
             Some(expires_at) => request
-                .until_date(safe_telegram_until_date(expires_at).map_err(|_| true)?)
+                .until_date(
+                    crate::telegram::restriction_port::safe_telegram_until_date(expires_at)
+                        .map_err(|_| true)?,
+                )
                 .await
                 .map(|_| ())
                 .map_err(|error| telegram_outcome_unknown(&error)),
@@ -1494,27 +1435,17 @@ async fn restore_action(
             ChatPermissions::empty(),
         )
         .use_independent_chat_permissions(true)
-        .until_date(safe_telegram_until_date(previous.expires_at.ok_or(true)?).map_err(|_| true)?)
+        .until_date(
+            crate::telegram::restriction_port::safe_telegram_until_date(
+                previous.expires_at.ok_or(true)?,
+            )
+            .map_err(|_| true)?,
+        )
         .await
         .map(|_| ())
         // A failed restore after unbanning has already changed Telegram state.
         .map_err(|_| true)
     }
-}
-
-fn safe_telegram_until_date(
-    expires_at: chrono::DateTime<Utc>,
-) -> Result<chrono::DateTime<Utc>, teloxide::RequestError> {
-    const MIN_REMAINING: ChronoDuration = ChronoDuration::seconds(45);
-    if expires_at.signed_duration_since(Utc::now()) < MIN_REMAINING {
-        return Err(teloxide::RequestError::Io(
-            std::io::Error::other(
-                "temporary Telegram restriction is too close to expiry".to_string(),
-            )
-            .into(),
-        ));
-    }
-    Ok(expires_at)
 }
 
 async fn default_chat_permissions(
@@ -1538,10 +1469,8 @@ async fn default_chat_permissions(
 }
 
 fn telegram_outcome_unknown(error: &teloxide::RequestError) -> bool {
-    matches!(
-        error,
-        teloxide::RequestError::Network(_) | teloxide::RequestError::InvalidJson { .. }
-    )
+    crate::telegram::restriction_port::classify_telegram_error(error)
+        == manual_moderation::EffectOutcome::Unknown
 }
 
 fn action_label(action: &str, expires_at: Option<chrono::DateTime<Utc>>) -> String {
@@ -2495,7 +2424,10 @@ mod tests {
         use crate::features::manual_moderation::EffectOutcome;
 
         let io = teloxide::RequestError::Io(std::sync::Arc::new(std::io::Error::other("test")));
-        assert_eq!(classify_telegram_error(&io), EffectOutcome::Rejected);
+        assert_eq!(
+            crate::telegram::restriction_port::classify_telegram_error(&io),
+            EffectOutcome::Rejected
+        );
         assert!(!telegram_outcome_unknown(&io));
 
         let invalid_json = teloxide::RequestError::InvalidJson {
@@ -2505,7 +2437,7 @@ mod tests {
             raw: "{".into(),
         };
         assert_eq!(
-            classify_telegram_error(&invalid_json),
+            crate::telegram::restriction_port::classify_telegram_error(&invalid_json),
             EffectOutcome::Unknown
         );
         assert!(telegram_outcome_unknown(&invalid_json));
@@ -2513,14 +2445,27 @@ mod tests {
         let api = teloxide::RequestError::Api(teloxide::ApiError::Unknown(
             "Bad Request: test".to_string(),
         ));
-        assert_eq!(classify_telegram_error(&api), EffectOutcome::Rejected);
+        assert_eq!(
+            crate::telegram::restriction_port::classify_telegram_error(&api),
+            EffectOutcome::Rejected
+        );
         assert!(!telegram_outcome_unknown(&api));
     }
 
     #[test]
     fn temporary_telegram_restrictions_keep_a_margin_above_the_api_30_second_boundary() {
-        assert!(safe_telegram_until_date(Utc::now() + ChronoDuration::seconds(44)).is_err());
-        assert!(safe_telegram_until_date(Utc::now() + ChronoDuration::seconds(60)).is_ok());
+        assert!(
+            crate::telegram::restriction_port::safe_telegram_until_date(
+                Utc::now() + ChronoDuration::seconds(44)
+            )
+            .is_err()
+        );
+        assert!(
+            crate::telegram::restriction_port::safe_telegram_until_date(
+                Utc::now() + ChronoDuration::seconds(60)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

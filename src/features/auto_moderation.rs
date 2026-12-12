@@ -461,6 +461,18 @@ pub(crate) async fn delete_first_message_for_user(
     Ok(())
 }
 
+/// Negative source-message namespace for automatic batches: audit job
+/// ids ({positive}) negated so they can never collide with a real
+/// Telegram message id in the `(chat_id, source_message_id)` batch key.
+/// `None` when the job id cannot be represented safely; enforcement then
+/// skips instead of improvising a key.
+fn auto_batch_source_message_id(job_id: i64) -> Option<i32> {
+    if job_id <= 0 {
+        return None;
+    }
+    i32::try_from(job_id).ok().and_then(|id| id.checked_neg())
+}
+
 async fn ban_spammer(
     bot: &Bot,
     pool: &sqlx::PgPool,
@@ -470,6 +482,11 @@ async fn ban_spammer(
     policy: &AutoPolicy,
     auto_ban_evidence: &[String],
 ) -> anyhow::Result<()> {
+    use crate::features::manual_moderation::{
+        ActionPreparation, BatchClaim, PgModerationStore, TargetOutcome, execute_restriction_batch,
+        types::SanctionKind,
+    };
+
     let message_ids: Vec<i32> = sqlx::query_scalar(
         "select message_id from telegram_messages where chat_id = $1 and user_id = $2 and source_channel_id is null order by message_id desc limit $3",
     )
@@ -478,7 +495,8 @@ async fn ban_spammer(
     .bind(MAX_DELETE_MESSAGES)
     .fetch_all(pool)
     .await?;
-    // Recheck after DB reads, immediately before the irreversible Telegram call.
+    // Recheck after DB reads, before durable intent creation; the
+    // executor revalidates inside prepare before any Telegram effect.
     if latest_label_is_not_spam(pool, job.chat_id, job.telegram_user_id).await? {
         tracing::info!(
             chat_id = job.chat_id,
@@ -487,17 +505,114 @@ async fn ban_spammer(
         );
         return Ok(());
     }
-    if let Err(error) = bot
-        .ban_chat_member(ChatId(job.chat_id), UserId(job.telegram_user_id as u64))
-        .await
-    {
+    // Durable intent first: the ban goes through the shared moderation
+    // executor (prepare -> start -> Telegram effect -> finish), so a
+    // crash between effect and recording lands in `unknown` instead of
+    // silently repeating the ban on the next audit run. Re-runs of the
+    // same audit job reuse the batch via the negative source id.
+    let Some(source_message_id) = auto_batch_source_message_id(job.id) else {
+        tracing::warn!(
+            chat_id = job.chat_id,
+            user_id = job.telegram_user_id,
+            audit_job_id = job.id,
+            "auto ban skipped: audit job id cannot be namespaced into a batch key"
+        );
+        return Ok(());
+    };
+    let batch = crate::features::manual_moderation::create_batch(
+        pool,
+        job.chat_id,
+        0,
+        source_message_id,
+        "auto_ban",
+    )
+    .await?;
+    match crate::features::manual_moderation::claim_batch(pool, batch.id).await? {
+        BatchClaim::Busy => {
+            tracing::warn!(
+                chat_id = job.chat_id,
+                user_id = job.telegram_user_id,
+                "auto ban skipped: batch already claimed"
+            );
+            return Ok(());
+        }
+        BatchClaim::Finished(_) => {
+            tracing::info!(
+                chat_id = job.chat_id,
+                user_id = job.telegram_user_id,
+                "auto ban already processed for this audit job"
+            );
+            return Ok(());
+        }
+        BatchClaim::Claimed => {}
+    }
+    let reason = format!("auto_ban score={score}");
+    let preparations = [ActionPreparation {
+        batch_id: batch.id,
+        chat_id: job.chat_id,
+        target_user_id: job.telegram_user_id,
+        actor_user_id: 0,
+        action: "ban",
+        reason: Some(reason.as_str()),
+        expires_at: None,
+        automatic: true,
+    }];
+    let store = PgModerationStore::new(pool.clone());
+    let telegram =
+        crate::telegram::restriction_port::TeloxideRestrictionPort::new(bot, ChatId(job.chat_id));
+    let outcomes = execute_restriction_batch(
+        &store,
+        &telegram,
+        &preparations,
+        &[job.telegram_user_id],
+        SanctionKind::Ban,
+    )
+    .await?;
+    let outcome = outcomes.into_iter().next().expect("one target");
+    let applied = matches!(
+        outcome,
+        TargetOutcome::Applied { .. }
+            | TargetOutcome::AlreadyApplied { .. }
+            | TargetOutcome::AppliedUnrecorded { .. }
+    );
+    let finish_text = match &outcome {
+        TargetOutcome::Applied { .. } | TargetOutcome::AlreadyApplied { .. } => "auto_ban applied",
+        TargetOutcome::AppliedUnrecorded { .. } => "auto_ban applied_unrecorded",
+        TargetOutcome::Rejected { .. } => "auto_ban rejected",
+        TargetOutcome::Unknown { .. } => "auto_ban unknown",
+        other => {
+            tracing::warn!(
+                chat_id = job.chat_id,
+                user_id = job.telegram_user_id,
+                score,
+                outcome = ?other,
+                "auto moderation ban did not apply"
+            );
+            "auto_ban not_applied"
+        }
+    };
+    if matches!(outcome, TargetOutcome::Rejected { .. }) {
         tracing::warn!(
             chat_id = job.chat_id,
             user_id = job.telegram_user_id,
             score,
-            %error,
             "auto moderation failed to ban user"
         );
+    }
+    if matches!(outcome, TargetOutcome::Unknown { .. }) {
+        tracing::warn!(
+            chat_id = job.chat_id,
+            user_id = job.telegram_user_id,
+            score,
+            "auto moderation ban outcome unknown; manual reconciliation required"
+        );
+    }
+    if !applied {
+        if let Err(error) =
+            crate::features::manual_moderation::finish_batch(pool, batch.id, finish_text).await
+        {
+            tracing::error!(%error, batch_id = batch.id, "failed to finish auto ban batch");
+        }
         return Ok(());
     }
     let mut deleted = 0;
@@ -510,29 +625,47 @@ async fn ban_spammer(
             deleted += 1;
         }
     }
-    record_spam(
-        pool,
-        job.chat_id,
-        job.telegram_user_id,
-        &SpamLabel {
-            subtype: "auto_enforcement".to_string(),
-            source: LabelSource::System,
-            reason: format!(
-                "Auto-ban at score {score} (review {}, ban {})",
-                policy.review_threshold, policy.ban_threshold
-            ),
-            evidence: serde_json::json!({
-                    "score": score,
-                "review_threshold": policy.review_threshold,
-                "ban_threshold": policy.ban_threshold,
-                "auto_ban_evidence": auto_ban_evidence,
-                "deleted_messages": deleted,
-            }),
-            operator_id: None,
-        },
-        false,
-    )
-    .await?;
+    // Deduplicate the System label on AlreadyApplied reruns: a crash
+    // after record_spam but before finish_batch must not append a
+    // second identical auto_enforcement event.
+    let already_labeled = matches!(outcome, TargetOutcome::AlreadyApplied { .. })
+        && sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from spam_label_events where chat_id = $1 and telegram_user_id = $2 and label = 'spam' and subtype = 'auto_enforcement')",
+        )
+        .bind(job.chat_id)
+        .bind(job.telegram_user_id)
+        .fetch_one(pool)
+        .await?;
+    if !already_labeled {
+        record_spam(
+            pool,
+            job.chat_id,
+            job.telegram_user_id,
+            &SpamLabel {
+                subtype: "auto_enforcement".to_string(),
+                source: LabelSource::System,
+                reason: format!(
+                    "Auto-ban at score {score} (review {}, ban {})",
+                    policy.review_threshold, policy.ban_threshold
+                ),
+                evidence: serde_json::json!({
+                        "score": score,
+                    "review_threshold": policy.review_threshold,
+                    "ban_threshold": policy.ban_threshold,
+                    "auto_ban_evidence": auto_ban_evidence,
+                    "deleted_messages": deleted,
+                }),
+                operator_id: None,
+            },
+            false,
+        )
+        .await?;
+    }
+    if let Err(error) =
+        crate::features::manual_moderation::finish_batch(pool, batch.id, finish_text).await
+    {
+        tracing::error!(%error, batch_id = batch.id, "failed to finish auto ban batch");
+    }
     tracing::warn!(
         chat_id = job.chat_id,
         user_id = job.telegram_user_id,
@@ -547,6 +680,25 @@ async fn ban_spammer(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn auto_batch_source_id_uses_negative_namespace_without_collisions() {
+        assert_eq!(auto_batch_source_message_id(1), Some(-1));
+        assert_eq!(auto_batch_source_message_id(42), Some(-42));
+        assert_eq!(
+            auto_batch_source_message_id(i64::from(i32::MAX)),
+            Some(-i32::MAX)
+        );
+        // Zero/negative job ids and values that cannot be negated inside
+        // i32 are skipped instead of colliding with real message ids.
+        assert_eq!(auto_batch_source_message_id(0), None);
+        assert_eq!(auto_batch_source_message_id(-7), None);
+        assert_eq!(auto_batch_source_message_id(i64::from(i32::MAX) + 1), None);
+        for job_id in [1_i64, 42, 1_000_000] {
+            let source_id = auto_batch_source_message_id(job_id).unwrap();
+            assert!(source_id < 0, "audit keys must stay negative: {source_id}");
+        }
+    }
 
     #[test]
     fn deterministic_campaign_is_confirmed_auto_ban_evidence() {
