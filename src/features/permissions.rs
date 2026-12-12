@@ -66,6 +66,18 @@ pub enum Action {
     /// (mute/ban/warn/unmute/unban/undo vs unwarn); per-kind granularity
     /// is a later migration step.
     ManualModerate { requires_restrict_right: bool },
+    /// Private-DM gateway access (pre-invocation gate): private chat +
+    /// gateway enabled + allowlist membership. Deliberately independent
+    /// of `ask_enabled`, matching the historical computation.
+    PrivateGatewayAccess,
+    /// Group mention/reply gateway invocation in a managed chat.
+    AskChatGateway,
+    /// `/ask` command invocation (group chat or allowlisted private DM).
+    AskCommand,
+    /// `/forget` own-memory erasure (same predicate as `AskCommand`).
+    ForgetMemory,
+    /// `/chat_note` / `/user_note` write by a chat administrator/owner.
+    WriteNote,
 }
 
 /// The object the action applies to. Identifiers only; loading the object
@@ -86,6 +98,11 @@ pub enum Resource {
     /// carried by `Scope`); target-level resources are checked by the
     /// moderation service after authorization.
     ManualModerationBatch,
+    /// An Ask conversation surface in one chat (retrieval scope checks
+    /// stay with the adapter, after authorization).
+    AskConversation {
+        chat_id: i64,
+    },
 }
 
 /// Where the decision applies. The distinction between the chat holding a
@@ -115,6 +132,19 @@ pub enum LiveAdminStatus {
     NotFetched,
 }
 
+/// Ask-gateway facts, gathered by adapters from validated config and
+/// the incoming message shape (no live Telegram calls).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AskFacts<'a> {
+    pub enabled: bool,
+    pub chat_allowed: bool,
+    pub is_private: bool,
+    pub private_gateway_enabled: bool,
+    pub default_chat_resolves: bool,
+    pub private_user_ids: &'a [i64],
+    pub allow_chat_admins: bool,
+}
+
 /// Facts the policy is allowed to consult. Adapters gather live facts
 /// lazily so the number/order of Telegram API calls is unchanged:
 /// evaluate with `NotFetched`, and only fetch live evidence when the
@@ -133,6 +163,7 @@ pub struct PolicyFacts<'a> {
     pub actor_privileged: bool,
     pub actor_can_restrict: bool,
     pub bot_can_restrict: bool,
+    pub ask: AskFacts<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +182,10 @@ pub enum DenyReason {
     MissingActorRestrictRight,
     /// Action requires restrict rights the bot itself does not hold.
     MissingBotRestrictRight,
+    /// Subject is not on the private Ask allowlist / gateway disabled.
+    NotPrivateAskUser,
+    /// Ask is disabled or the chat does not allow it.
+    AskDisabledOrChatNotAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +299,58 @@ pub fn decide(
                 PolicyDecision::Allow
             }
         }
+        Action::PrivateGatewayAccess => {
+            let ask = &facts.ask;
+            let allowed = ask.is_private
+                && ask.private_gateway_enabled
+                && ask.private_user_ids.contains(&user_id);
+            if allowed {
+                PolicyDecision::Allow
+            } else {
+                deny(DenyReason::NotPrivateAskUser, facts.live_admin)
+            }
+        }
+        Action::AskChatGateway => {
+            let ask = &facts.ask;
+            if ask.enabled && !ask.is_private && ask.chat_allowed {
+                PolicyDecision::Allow
+            } else {
+                deny(DenyReason::AskDisabledOrChatNotAllowed, facts.live_admin)
+            }
+        }
+        Action::AskCommand | Action::ForgetMemory => {
+            let ask = &facts.ask;
+            // Historical divergence pinned on purpose: the command path
+            // does not consult `private_gateway_enabled` (only the
+            // gateway-message path above does).
+            let allowed = ask.enabled
+                && (ask.chat_allowed
+                    || (ask.is_private
+                        && ask.default_chat_resolves
+                        && ask.private_user_ids.contains(&user_id)));
+            if allowed {
+                PolicyDecision::Allow
+            } else {
+                deny(DenyReason::AskDisabledOrChatNotAllowed, facts.live_admin)
+            }
+        }
+        Action::WriteNote => {
+            if is_owner {
+                return PolicyDecision::Allow;
+            }
+            if !facts.ask.allow_chat_admins {
+                // Definitive denial, not missing evidence: adapters must
+                // not fetch live rights when chat admins are not allowed.
+                return PolicyDecision::Deny {
+                    reason: DenyReason::NotChatAdmin,
+                    evidence_unavailable: false,
+                };
+            }
+            match facts.live_admin {
+                LiveAdminStatus::Admin => PolicyDecision::Allow,
+                _ => deny(DenyReason::NotChatAdmin, facts.live_admin),
+            }
+        }
     }
 }
 
@@ -284,6 +371,7 @@ mod tests {
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            ask: AskFacts::default(),
         }
     }
 
@@ -491,6 +579,217 @@ mod tests {
             decide_manual(true, true, false, true),
             PolicyDecision::Deny {
                 reason: DenyReason::MissingBotRestrictRight,
+                evidence_unavailable: false,
+            }
+        );
+    }
+
+    fn ask_facts(ask: AskFacts<'static>) -> PolicyFacts<'static> {
+        PolicyFacts {
+            owner_id: Some(OWNER),
+            reviewer_ids: &[],
+            live_admin: LiveAdminStatus::NotFetched,
+            actor_privileged: false,
+            actor_can_restrict: false,
+            bot_can_restrict: false,
+            ask,
+        }
+    }
+
+    fn ask_decide(
+        subject: AuthenticatedSubject,
+        action: Action,
+        ask: AskFacts<'static>,
+    ) -> PolicyDecision {
+        decide(
+            subject,
+            action,
+            &Resource::AskConversation { chat_id: -100 },
+            &Scope::Chat { chat_id: -100 },
+            &ask_facts(ask),
+        )
+    }
+
+    const PRIVATE_USER: i64 = 500;
+
+    #[test]
+    fn private_gateway_access_ignores_enabled_flag() {
+        // Historical computation: private + gateway enabled + allowlist,
+        // independent of ask_enabled/chat flags.
+        let base = AskFacts {
+            enabled: false,
+            chat_allowed: false,
+            is_private: true,
+            private_gateway_enabled: true,
+            default_chat_resolves: false,
+            private_user_ids: &[PRIVATE_USER],
+            allow_chat_admins: false,
+        };
+        assert_eq!(
+            ask_decide(user(PRIVATE_USER), Action::PrivateGatewayAccess, base),
+            PolicyDecision::Allow
+        );
+        assert!(
+            !ask_decide(
+                user(PRIVATE_USER),
+                Action::PrivateGatewayAccess,
+                AskFacts {
+                    private_gateway_enabled: false,
+                    ..base
+                },
+            )
+            .is_allow()
+        );
+        assert!(!ask_decide(user(MEMBER), Action::PrivateGatewayAccess, base).is_allow());
+        assert!(
+            !ask_decide(
+                user(PRIVATE_USER),
+                Action::PrivateGatewayAccess,
+                AskFacts {
+                    is_private: false,
+                    ..base
+                },
+            )
+            .is_allow()
+        );
+    }
+
+    #[test]
+    fn ask_chat_gateway_requires_enabled_and_chat_flag_in_group() {
+        let group = AskFacts {
+            enabled: true,
+            chat_allowed: true,
+            is_private: false,
+            ..AskFacts::default()
+        };
+        assert_eq!(
+            ask_decide(user(MEMBER), Action::AskChatGateway, group),
+            PolicyDecision::Allow
+        );
+        for ask in [
+            AskFacts {
+                enabled: false,
+                ..group
+            },
+            AskFacts {
+                chat_allowed: false,
+                ..group
+            },
+            AskFacts {
+                is_private: true,
+                ..group
+            },
+        ] {
+            assert!(
+                !ask_decide(user(MEMBER), Action::AskChatGateway, ask).is_allow(),
+                "{ask:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ask_command_and_forget_ignore_the_gateway_flag() {
+        // Pinned historical divergence: command/forget check the private
+        // allowlist + resolvable default chat, NOT private_gateway_enabled.
+        let private_ok = AskFacts {
+            enabled: true,
+            chat_allowed: false,
+            is_private: true,
+            private_gateway_enabled: false,
+            default_chat_resolves: true,
+            private_user_ids: &[PRIVATE_USER],
+            allow_chat_admins: false,
+        };
+        for action in [Action::AskCommand, Action::ForgetMemory] {
+            assert_eq!(
+                ask_decide(user(PRIVATE_USER), action, private_ok),
+                PolicyDecision::Allow,
+                "{action:?}"
+            );
+            assert!(
+                !ask_decide(
+                    user(PRIVATE_USER),
+                    action,
+                    AskFacts {
+                        default_chat_resolves: false,
+                        ..private_ok
+                    },
+                )
+                .is_allow(),
+                "{action:?} without default chat must deny"
+            );
+            assert!(
+                !ask_decide(
+                    user(PRIVATE_USER),
+                    action,
+                    AskFacts {
+                        enabled: false,
+                        ..private_ok
+                    },
+                )
+                .is_allow(),
+                "{action:?} disabled must deny"
+            );
+        }
+        // Group chat path needs no allowlist/default chat.
+        let group = AskFacts {
+            enabled: true,
+            chat_allowed: true,
+            is_private: false,
+            ..AskFacts::default()
+        };
+        assert_eq!(
+            ask_decide(user(MEMBER), Action::AskCommand, group),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn write_note_owner_bypasses_live_but_admins_need_the_flag() {
+        let allow_admins = AskFacts {
+            allow_chat_admins: true,
+            ..AskFacts::default()
+        };
+        let deny_admins = AskFacts::default();
+        let resource = Resource::AskConversation { chat_id: -100 };
+        let scope = Scope::Chat { chat_id: -100 };
+        let decide_note =
+            |subject: AuthenticatedSubject, live: LiveAdminStatus, ask: AskFacts<'static>| {
+                decide(
+                    subject,
+                    Action::WriteNote,
+                    &resource,
+                    &scope,
+                    &PolicyFacts {
+                        live_admin: live,
+                        ask,
+                        ..ask_facts(ask)
+                    },
+                )
+            };
+        // Owner: no live fetch needed (first phase allows).
+        assert_eq!(
+            decide_note(user(OWNER), LiveAdminStatus::NotFetched, allow_admins),
+            PolicyDecision::Allow
+        );
+        // Live privileged admin with flag on.
+        assert_eq!(
+            decide_note(user(ADMIN), LiveAdminStatus::Admin, allow_admins),
+            PolicyDecision::Allow
+        );
+        // Flag off: even a live admin is denied.
+        assert!(!decide_note(user(ADMIN), LiveAdminStatus::Admin, deny_admins).is_allow());
+        // Flag on but not fetched/unavailable: fail-closed evidence deny.
+        for live in [LiveAdminStatus::NotFetched, LiveAdminStatus::Unavailable] {
+            let decision = decide_note(user(ADMIN), live, allow_admins);
+            assert!(!decision.is_allow());
+            assert!(decision.evidence_unavailable(), "{live:?}");
+        }
+        // Member denied without evidence flag.
+        assert_eq!(
+            decide_note(user(MEMBER), LiveAdminStatus::NotAdmin, allow_admins),
+            PolicyDecision::Deny {
+                reason: DenyReason::NotChatAdmin,
                 evidence_unavailable: false,
             }
         );

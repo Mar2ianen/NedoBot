@@ -80,14 +80,53 @@ pub async fn handle_message(
     profile_refresh_queue: ProfileRefreshQueue,
     #[cfg(feature = "ask")] me: BotFullInfo,
 ) -> ResponseResult<()> {
-    let private_gateway_allowed = msg.chat.is_private()
-        && state.config.community.ask.gateway.private_messages_enabled
-        && msg.from.as_ref().is_some_and(|user| {
-            state
-                .config
-                .ask_private_user_ids
-                .contains(&(user.id.0 as i64))
-        });
+    let private_gateway_allowed = {
+        use crate::features::permissions::{
+            Action, AskFacts, AuthenticatedSubject, PolicyFacts, Resource, Scope, decide,
+        };
+        let subject = msg
+            .from
+            .as_ref()
+            .map(|user| AuthenticatedSubject::TelegramUser {
+                user_id: user.id.0 as i64,
+                is_bot: user.is_bot,
+            })
+            .unwrap_or(AuthenticatedSubject::Missing);
+        let facts = PolicyFacts {
+            owner_id: state.config.owner_telegram_id,
+            reviewer_ids: &[],
+            live_admin: crate::features::permissions::LiveAdminStatus::NotFetched,
+            actor_privileged: false,
+            actor_can_restrict: false,
+            bot_can_restrict: false,
+            ask: AskFacts {
+                enabled: state.config.ask_enabled,
+                chat_allowed: false,
+                is_private: msg.chat.is_private(),
+                private_gateway_enabled: state
+                    .config
+                    .community
+                    .ask
+                    .gateway
+                    .private_messages_enabled,
+                default_chat_resolves: false,
+                private_user_ids: &state.config.ask_private_user_ids,
+                allow_chat_admins: false,
+            },
+        };
+        decide(
+            subject,
+            Action::PrivateGatewayAccess,
+            &Resource::AskConversation {
+                chat_id: msg.chat.id.0,
+            },
+            &Scope::Chat {
+                chat_id: msg.chat.id.0,
+            },
+            &facts,
+        )
+        .is_allow()
+    };
     if !is_managed_chat(&state.config, msg.chat.id.0) && !private_gateway_allowed {
         tracing::debug!(chat_id = msg.chat.id.0, "ignored message from unknown chat");
         return Ok(());
@@ -114,8 +153,50 @@ pub async fn handle_message(
     #[cfg(feature = "ask")]
     if !msg.chat.is_private() || private_gateway_allowed {
         let gateway = &state.config.community.ask.gateway;
-        let chat_gateway_allowed = state.config.ask_enabled
-            && managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ask);
+        let chat_gateway_allowed = {
+            use crate::features::permissions::{
+                Action, AskFacts, AuthenticatedSubject, PolicyFacts, Resource, Scope, decide,
+            };
+            let subject = msg
+                .from
+                .as_ref()
+                .map(|user| AuthenticatedSubject::TelegramUser {
+                    user_id: user.id.0 as i64,
+                    is_bot: user.is_bot,
+                })
+                .unwrap_or(AuthenticatedSubject::Missing);
+            let facts = PolicyFacts {
+                owner_id: state.config.owner_telegram_id,
+                reviewer_ids: &[],
+                live_admin: crate::features::permissions::LiveAdminStatus::NotFetched,
+                actor_privileged: false,
+                actor_can_restrict: false,
+                bot_can_restrict: false,
+                ask: AskFacts {
+                    enabled: state.config.ask_enabled,
+                    chat_allowed: managed_chat_allows(&state.config, msg.chat.id.0, |chat| {
+                        chat.ask
+                    }),
+                    is_private: msg.chat.is_private(),
+                    private_gateway_enabled: gateway.private_messages_enabled,
+                    default_chat_resolves: false,
+                    private_user_ids: &state.config.ask_private_user_ids,
+                    allow_chat_admins: false,
+                },
+            };
+            decide(
+                subject,
+                Action::AskChatGateway,
+                &Resource::AskConversation {
+                    chat_id: msg.chat.id.0,
+                },
+                &Scope::Chat {
+                    chat_id: msg.chat.id.0,
+                },
+                &facts,
+            )
+            .is_allow()
+        };
         if (chat_gateway_allowed || private_gateway_allowed)
             && let Some(question) = crate::features::ask::gateway::invocation_question_with_aliases(
                 &msg,

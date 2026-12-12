@@ -115,6 +115,7 @@ async fn handle_spam_review_callback(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
     let mut auth_decision = crate::features::permissions::decide(
@@ -267,6 +268,7 @@ async fn handle_report_callback(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
     let mut decision = crate::features::permissions::decide(
