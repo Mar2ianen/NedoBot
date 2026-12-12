@@ -4,7 +4,7 @@
 <a href="tg://user?id=2">&lt;Target&amp;&gt;</a>
  · id=2
 <b>Репортёр: </b>
-Reporter
+<a href="tg://user?id=1">Reporter</a>
  · id=1
 Сообщение: текст · 
 <tg-time unix="1735689600" format="Dt">2025-01-01 03:00</tg-time>

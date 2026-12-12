@@ -37,7 +37,11 @@
           "text": "Репортёр: ",
           "type": "bold"
         },
-        "Reporter",
+        {
+          "text": "Reporter",
+          "url": "tg://user?id=1",
+          "type": "url"
+        },
         " · id=1"
       ]
     },

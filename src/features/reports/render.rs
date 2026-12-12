@@ -48,7 +48,7 @@ pub fn render_report(card: &ReportCard, time: &TimeContext) -> InputRichMessage 
         ])),
         InputRichBlock::Paragraph(paragraph([
             bold("Репортёр: "),
-            plain(reporter_name),
+            linked(reporter_name, reporter_url(card)),
             plain(format!(" · id={}", card.reporter_user_id)),
         ])),
         InputRichBlock::Paragraph(paragraph([
@@ -127,7 +127,7 @@ pub fn render_report_html_fallback(card: &ReportCard, time: &TimeContext) -> Str
     ]));
     html.line(lines([
         html_bold("Репортёр: "),
-        Html::text(reporter_name),
+        Html::link(reporter_name, reporter_url(card)),
         Html::text(format!(" · id={}", card.reporter_user_id)),
     ]));
     html.line(lines([
@@ -221,18 +221,32 @@ fn linked(text: impl Into<String>, url: String) -> RichText {
     })
 }
 
-fn profile_url(card: &ReportCard) -> Option<String> {
-    let username = card
-        .profile_username
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| card.target_snapshot.get("username").and_then(Value::as_str))?
-        .trim();
+fn username_url(username: &str) -> Option<String> {
+    let username = username.trim();
     let valid = (5..=32).contains(&username.len())
         && username
             .bytes()
             .all(|character| character.is_ascii_alphanumeric() || character == b'_');
     valid.then(|| format!("https://t.me/{username}"))
+}
+
+fn profile_url(card: &ReportCard) -> Option<String> {
+    let username = card
+        .profile_username
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| card.target_snapshot.get("username").and_then(Value::as_str))?;
+    username_url(username)
+}
+
+/// D12: репортёр кликабелен так же, как цель (username из snapshot,
+/// иначе tg://user?id=).
+fn reporter_url(card: &ReportCard) -> String {
+    card.reporter_snapshot
+        .get("username")
+        .and_then(Value::as_str)
+        .and_then(username_url)
+        .unwrap_or_else(|| format!("tg://user?id={}", card.reporter_user_id))
 }
 
 fn display_name(
@@ -880,15 +894,43 @@ mod tests {
     #[test]
     fn report_card_matches_golden_fixtures() {
         let card = card();
-        assert_eq!(
-            render_report_html_fallback(&card, &test_time()),
-            include_str!("fixtures/report.html.golden.txt")
+        let html = render_report_html_fallback(&card, &test_time());
+        let rich = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&render_report(&card, &test_time())).unwrap()
         );
-        let rich = serde_json::to_string_pretty(&render_report(&card, &test_time())).unwrap();
-        assert_eq!(
-            format!("{rich}\n"),
-            include_str!("fixtures/report.rich.json.golden.txt")
+        if std::env::var_os("GOLDEN_DUMP").is_some() {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/features/reports/fixtures");
+            std::fs::write(dir.join("report.html.golden.txt"), &html).unwrap();
+            std::fs::write(dir.join("report.rich.json.golden.txt"), &rich).unwrap();
+            return;
+        }
+        assert_eq!(html, include_str!("fixtures/report.html.golden.txt"));
+        assert_eq!(rich, include_str!("fixtures/report.rich.json.golden.txt"));
+    }
+
+    #[test]
+    fn reporter_with_username_links_to_tme_in_both_dialects() {
+        let mut card = card();
+        card.reporter_snapshot = json!({"first_name": "Reporter", "username": "reporter1"});
+        let html = render_report_html_fallback(&card, &test_time());
+        assert!(
+            html.contains(r#"<a href="https://t.me/reporter1">@reporter1</a>"#),
+            "{html}"
         );
+        let rich = serde_json::to_string(&render_report(&card, &test_time())).unwrap();
+        assert!(rich.contains("https://t.me/reporter1"), "{rich}");
+        // Invalid usernames fall back to the tg:// deep link.
+        card.reporter_snapshot = json!({"first_name": "Reporter", "username": "bad/name"});
+        let html = render_report_html_fallback(&card, &test_time());
+        assert!(
+            html.contains(r#"<a href="tg://user?id=1">@bad/name</a>"#),
+            "{html}"
+        );
+        let rich = serde_json::to_string(&render_report(&card, &test_time())).unwrap();
+        assert!(rich.contains("tg://user?id=1"), "{rich}");
+        assert!(!rich.contains("t.me/bad"), "{rich}");
     }
     fn escaping_card() -> ReportCard {
         let mut card = card();
