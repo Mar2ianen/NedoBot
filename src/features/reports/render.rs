@@ -9,7 +9,7 @@ use teloxide::{
     utils::time::{DateTimeFormat, DateTimeToken, TimeContext},
 };
 
-use super::repo::{ReportCard, ReportResolution};
+use super::repo::{ReportCard, ReportResolution, truncate};
 
 pub fn render_report(card: &ReportCard, time: &TimeContext) -> InputRichMessage {
     let target_name = display_name(
@@ -86,15 +86,15 @@ pub fn render_report(card: &ReportCard, time: &TimeContext) -> InputRichMessage 
 
     blocks.push(InputRichBlock::Paragraph(paragraph([
         bold("Профиль: "),
-        plain(truncate(&profile_summary(card), 700)),
+        plain(truncate(&card.profile_summary, 700)),
     ])));
     blocks.push(InputRichBlock::Paragraph(paragraph([
         bold("Активность: "),
-        plain(truncate(&activity_summary(card, time), 350)),
+        plain(truncate(&card.activity_summary, 350)),
     ])));
     blocks.push(InputRichBlock::Paragraph(paragraph([
         bold("Антиспам: "),
-        plain(truncate(&spam_summary(card, time), 900)),
+        plain(truncate(&card.spam_summary, 900)),
     ])));
 
     InputRichMessage::blocks(blocks)
@@ -155,15 +155,15 @@ pub fn render_report_html_fallback(card: &ReportCard, time: &TimeContext) -> Str
     html.line(Html::expandable_blockquote(quote));
     html.line(Html::text(format!(
         "Профиль: {}",
-        truncate(&profile_summary(card), 350)
+        truncate(&card.profile_summary, 350)
     )));
     html.line(Html::text(format!(
         "Активность: {}",
-        truncate(&activity_summary(card, time), 200)
+        truncate(&card.activity_summary, 200)
     )));
     html.line(Html::text(format!(
         "Антиспам: {}",
-        truncate(&spam_summary(card, time), 450)
+        truncate(&card.spam_summary, 450)
     )));
     html.into_string()
 }
@@ -291,378 +291,6 @@ fn display_name_from_snapshot(snapshot: &Value, user_id: i64) -> String {
         .unwrap_or_else(|| format!("user {user_id}"))
 }
 
-fn profile_summary(card: &ReportCard) -> String {
-    let mut values = Vec::new();
-    if let Some(username) = card.profile_username.as_deref() {
-        values.push(format!("@{username}"));
-    }
-    if card
-        .profile_is_bot
-        .or_else(|| card.target_snapshot.get("is_bot").and_then(Value::as_bool))
-        == Some(true)
-    {
-        values.push("бот".to_owned());
-    }
-    if card.profile_is_premium == Some(true) {
-        values.push("премиум".to_owned());
-    }
-    if let Some(language) = card.profile_language_code.as_deref() {
-        values.push(format!("язык: {language}"));
-    }
-    if let Some(status) = card.member_status.as_deref() {
-        values.push(format!("статус: {}", human_member_status(status)));
-    }
-    if card.is_admin == Some(true) {
-        values.push("админ".to_owned());
-    }
-    if let Some(bio) = card.profile_bio.as_deref() {
-        values.push(format!("описание: {}", truncate(bio, 180)));
-    }
-    if card.personal_channel_has_adult_links == Some(true) {
-        values.push("ссылки 18+ в личном канале".to_owned());
-    }
-    if let Some(title) = card.personal_channel_title.as_deref() {
-        values.push(format!("канал: {}", truncate(title, 100)));
-    }
-    if let Some(username) = card.personal_channel_username.as_deref() {
-        values.push(format!("имя канала: @{username}"));
-    }
-    if let Some(is_present) = card.is_present {
-        values.push(if is_present {
-            "сейчас в чате".to_owned()
-        } else {
-            "сейчас не в чате".to_owned()
-        });
-    }
-    if values.is_empty() {
-        "данных профиля нет".to_owned()
-    } else {
-        values.join(" · ")
-    }
-}
-
-fn count_or_no_data(value: Option<i64>) -> String {
-    value.map_or_else(|| "нет данных".to_owned(), |value| value.to_string())
-}
-
-fn activity_summary(card: &ReportCard, time: &TimeContext) -> String {
-    // D10: неизвестный счётчик (None) не является измеренным нулём.
-    let messages = count_or_no_data(card.message_count);
-    let replies = count_or_no_data(card.reply_count);
-    let links = count_or_no_data(card.link_count);
-    let media = count_or_no_data(card.media_count);
-    format!(
-        "сообщений: {messages}, ответов: {replies}, ссылок: {links}, медиа: {media}; первое появление: {}; последнее сообщение: {}; статус наблюдался: {}",
-        card.first_seen_at
-            .map(|value| format_time(value, time))
-            .unwrap_or_else(|| "нет".to_owned()),
-        card.last_seen_at
-            .map(|value| format_time(value, time))
-            .unwrap_or_else(|| "нет".to_owned()),
-        card.member_observed_at
-            .map(|value| format_time(value, time))
-            .unwrap_or_else(|| "нет".to_owned()),
-    )
-}
-
-fn spam_summary(card: &ReportCard, time: &TimeContext) -> String {
-    let mut values = Vec::new();
-    if card.is_spammer == Some(true) {
-        values.push("уже отмечен как спамер".to_owned());
-    }
-    if let Some(score) = card.spam_score {
-        values.push(format!("оценка спама: {score}"));
-    }
-    if let Some(kind) = card.spam_type.as_deref() {
-        values.push(format!("тип: {}", human_spam_type(kind)));
-    }
-    if let Some(reason) = card.spam_reason.as_deref() {
-        values.push(format!("причина {}", truncate(reason, 160)));
-    }
-    if let Some(types) = compact_json(card.spam_types.as_ref(), 180) {
-        values.push(format!("типы {types}"));
-    }
-    if let Some(labels) = compact_json(card.spam_profile_labels.as_ref(), 180) {
-        values.push(format!("метки профиля: {labels}"));
-    }
-    if let Some(score) = card.audit_risk_score {
-        let analyzed_at = card
-            .audit_analyzed_at
-            .map(|value| format!(" @{}", format_time(value, time)))
-            .unwrap_or_default();
-        values.push(format!(
-            "аудит: {score}/100, риск {}{}",
-            card.audit_risk_level
-                .as_deref()
-                .map(human_risk_level)
-                .unwrap_or("неизвестен"),
-            analyzed_at
-        ));
-    }
-    if let Some(class) = card.audit_primary_risk_class.as_deref() {
-        values.push(format!("класс риска: {}", human_risk_class(class)));
-    }
-    if let Some(labels) =
-        compact_humanized_array(card.audit_risk_labels.as_ref(), 240, human_audit_label)
-    {
-        values.push(format!("сигналы: {labels}"));
-    }
-    if let Some(reasons) =
-        compact_humanized_array(card.audit_risk_reasons.as_ref(), 320, human_audit_reason)
-    {
-        values.push(format!("основания: {reasons}"));
-    }
-    if values.is_empty() {
-        "сохранённых антиспам-сигналов нет".to_owned()
-    } else {
-        values.join(" · ")
-    }
-}
-
-fn human_json_leaf(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Number(_) => value.to_string(),
-        Value::Bool(true) => "да".to_owned(),
-        Value::Bool(false) => "нет".to_owned(),
-        Value::Null => "—".to_owned(),
-        Value::Array(_) | Value::Object(_) => "…".to_owned(),
-    }
-}
-
-fn compact_json(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    let value = value?;
-    if value.is_null()
-        || matches!(value, Value::Array(items) if items.is_empty())
-        || matches!(value, Value::Object(items) if items.is_empty())
-    {
-        return None;
-    }
-    let rendered = match value {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .take(6)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-            .join(", "),
-        // D11: object maps (e.g. spam type -> count) render as human
-        // "key: value" pairs, never as raw JSON.
-        Value::Object(items) => {
-            let mut rendered = items
-                .iter()
-                .take(6)
-                .map(|(key, value)| format!("{key}: {}", human_json_leaf(value)))
-                .collect::<Vec<_>>();
-            if items.len() > 6 {
-                rendered.push(format!("… (+{})", items.len() - 6));
-            }
-            rendered.join(", ")
-        }
-        Value::String(text) => text.clone(),
-        Value::Number(_) | Value::Bool(_) => value.to_string(),
-        _ => return None,
-    };
-    (!rendered.trim().is_empty()).then(|| truncate(&rendered, max_chars))
-}
-
-fn compact_humanized_array(
-    value: Option<&Value>,
-    max_chars: usize,
-    humanize: fn(&str) -> String,
-) -> Option<String> {
-    let items = value?.as_array()?;
-    let rendered = items
-        .iter()
-        .filter_map(Value::as_str)
-        .take(8)
-        .map(humanize)
-        .collect::<Vec<_>>()
-        .join(" · ");
-    (!rendered.is_empty()).then(|| truncate(&rendered, max_chars))
-}
-
-fn human_member_status(status: &str) -> &str {
-    match status {
-        "creator" => "создатель",
-        "administrator" => "администратор",
-        "member" => "участник",
-        "restricted" => "ограничен",
-        "left" => "вышел",
-        "kicked" => "заблокирован",
-        _ => status,
-    }
-}
-
-fn human_spam_type(kind: &str) -> String {
-    match kind {
-        "adult_personal_channel_promo" => "реклама 18+ в личном канале".to_owned(),
-        "foreign_invite_link_spam" => "спам через ссылку-приглашение".to_owned(),
-        "llm_profile_bait" => "подозрительный профиль".to_owned(),
-        "promo_dm_bait" => "приманка в личные сообщения".to_owned(),
-        "link_dropper" => "распространение ссылок".to_owned(),
-        "fresh_account_risk" => "риск нового аккаунта".to_owned(),
-        _ => humanize_identifier(kind),
-    }
-}
-
-fn human_risk_level(level: &str) -> &str {
-    match level {
-        "high" => "высокий",
-        "medium" => "средний",
-        "low" => "низкий",
-        _ => level,
-    }
-}
-
-fn human_risk_class(class: &str) -> String {
-    match class {
-        "adult_personal_channel_promo" => "реклама 18+ в личном канале".to_owned(),
-        "foreign_invite_link_spam" => "спам через ссылку-приглашение".to_owned(),
-        "llm_profile_bait" => "подозрительный профиль".to_owned(),
-        "promo_dm_bait" => "приманка в личные сообщения".to_owned(),
-        "link_dropper" => "распространение ссылок".to_owned(),
-        "fresh_account_risk" => "риск нового аккаунта".to_owned(),
-        _ => humanize_identifier(class),
-    }
-}
-
-fn human_audit_label(label: &str) -> String {
-    match label {
-        "recent_high_telegram_id" => "очень свежий Telegram ID".to_owned(),
-        "single_message_account" => "первое и единственное сообщение".to_owned(),
-        "very_new_to_chat" => "недавно появился в чате".to_owned(),
-        "only_channel_post_comments" => "комментирует только посты канала".to_owned(),
-        "reply_to_channel_post_not_comment" => {
-            "отвечает прямо на пост, а не на комментарий".to_owned()
-        }
-        "personal_channel_attached" => "подключён личный канал".to_owned(),
-        "personal_channel_external_link" => "в личном канале есть внешняя ссылка".to_owned(),
-        "personal_channel_adult_links" => "в личном канале есть ссылки 18+".to_owned(),
-        "personal_channel_invite_link" => "в личном канале есть ссылка-приглашение".to_owned(),
-        "recent_personal_channel_id" => "очень свежий ID личного канала".to_owned(),
-        "short_burst_account" => "несколько сообщений за короткое время".to_owned(),
-        "chat_message_has_link" => "в сообщении есть ссылка".to_owned(),
-        "invite_link_from_new_user" => "новый пользователь отправил ссылку-приглашение".to_owned(),
-        "foreign_invite_link_message" => "ссылка-приглашение с иностранным текстом".to_owned(),
-        "username_random_suffix" => "username похож на автоматически созданный".to_owned(),
-        "username_many_digits" => "в username много цифр".to_owned(),
-        "missing_profile_photo" => "нет видимой аватарки".to_owned(),
-        "duplicate_message_text" => "повторяются одинаковые сообщения".to_owned(),
-        "duplicate_message_texture" => "повторяется структура сообщений".to_owned(),
-        "similar_message_texture" => "сообщения необычно похожи".to_owned(),
-        "only_replies_or_comments" => "пишет только в ответах и комментариях".to_owned(),
-        "reply_to_bot_comment" => "ответил в ветке комментария бота".to_owned(),
-        "very_short_bio" => "очень короткое описание профиля".to_owned(),
-        "explicit_adult_promo_bio" => "описание профиля рекламирует сервис 18+".to_owned(),
-        "profile_bio_subscription_invite_offer" => {
-            "описание профиля рекламирует платную подписку".to_owned()
-        }
-        "not_present_in_chat" => "пользователь больше не в чате".to_owned(),
-        "mixed_script_profile_homoglyphs" => {
-            "в имени смешаны похожие латинские и кириллические буквы".to_owned()
-        }
-        "atypical_feminine_first_name" => "нетипичный для чата женский шаблон имени".to_owned(),
-        "display_name_reused_by_spammers" => "имя встречалось у спамеров".to_owned(),
-        "username_reused_by_spammers" => "username встречался у спамеров".to_owned(),
-        "display_name_reused_by_mixed_labels" => {
-            "имя встречалось у разных типов пользователей".to_owned()
-        }
-        "username_reused_by_mixed_labels" => {
-            "username встречался у разных типов пользователей".to_owned()
-        }
-        "display_name_reused_by_confirmed_normal" => {
-            "имя встречалось только у обычных пользователей".to_owned()
-        }
-        "username_reused_by_confirmed_normal" => {
-            "username встречался только у обычных пользователей".to_owned()
-        }
-        "display_name_reused_by_new_accounts" => {
-            "имя повторяется у других новых аккаунтов".to_owned()
-        }
-        "username_reused_by_new_accounts" => {
-            "username повторяется у других новых аккаунтов".to_owned()
-        }
-        _ => humanize_identifier(label),
-    }
-}
-
-fn human_audit_reason(reason: &str) -> String {
-    match reason {
-        "Only one observed chat message" => "в чате замечено только одно сообщение".to_owned(),
-        "Few messages concentrated in a short window" => {
-            "несколько сообщений отправлены за короткое время".to_owned()
-        }
-        "New user posted a link" => "новый пользователь отправил ссылку".to_owned(),
-        "New user posted a Telegram invite link with foreign/CJK text" => {
-            "новый пользователь отправил ссылку-приглашение с иностранным текстом".to_owned()
-        }
-        "Very new user posted a Telegram invite link" => {
-            "очень новый пользователь отправил ссылку-приглашение".to_owned()
-        }
-        "Telegram user id is in the recent high-id range observed by the bot" => {
-            "Telegram ID попадает в недавно наблюдавшийся высокий диапазон".to_owned()
-        }
-        "New user only comments under channel posts" => {
-            "новый пользователь комментирует только посты канала".to_owned()
-        }
-        "New user replies directly to a channel post, not another comment" => {
-            "новый пользователь отвечает прямо на пост канала, а не на комментарий".to_owned()
-        }
-        "User was first seen in this chat less than six hours ago" => {
-            "пользователь впервые замечен в чате менее шести часов назад".to_owned()
-        }
-        "User was first seen in this chat less than a day ago" => {
-            "пользователь впервые замечен в чате менее суток назад".to_owned()
-        }
-        "User has an attached personal channel" => {
-            "у пользователя подключён личный канал".to_owned()
-        }
-        "Attached personal channel id is in a very high range" => {
-            "ID личного канала попадает в очень высокий диапазон".to_owned()
-        }
-        "Attached personal channel contains adult/invite promo links" => {
-            "в личном канале есть ссылки 18+ или приглашения".to_owned()
-        }
-        "Attached personal channel contains Telegram invite links" => {
-            "в личном канале есть ссылки-приглашения Telegram".to_owned()
-        }
-        "Attached personal channel contains an external link" => {
-            "в личном канале есть внешняя ссылка".to_owned()
-        }
-        "No visible profile photo via Bot API" => "через Bot API не видна аватарка".to_owned(),
-        "Very short bio on a new account" => "у нового аккаунта очень короткое описание".to_owned(),
-        "Profile name mixes Latin and Cyrillic look-alike letters" => {
-            "в имени смешаны похожие латинские и кириллические буквы".to_owned()
-        }
-        "New user appears only in comment/reply contexts, not as normal chat participant" => {
-            "новый пользователь появляется только в комментариях и ответах".to_owned()
-        }
-        "New user replied to a bot first-comment thread" => {
-            "новый пользователь ответил в ветке первого комментария бота".to_owned()
-        }
-        "Replying to an existing comment is strong evidence of genuine chat participation" => {
-            "ответ на существующий комментарий — сильный признак обычного участия в чате".to_owned()
-        }
-        _ => "дополнительный сигнал аудита".to_owned(),
-    }
-}
-
-fn humanize_identifier(value: &str) -> String {
-    value.replace(['_', '-'], " ")
-}
-
-/// Localized fallback text (instance render timezone) for embedding in
-/// composite summary strings that cannot carry tg-time markup.
-fn format_time(value: chrono::DateTime<chrono::Utc>, time: &TimeContext) -> String {
-    DateTimeToken::instant_in_unix(time, value.timestamp(), DateTimeFormat::DateTime)
-        .expect("report timestamp must fit into a Telegram timestamp")
-        .normalized()
-        .fallback_text
-        .clone()
-}
-
-/// Native Telegram time element for HTML surfaces.
 fn format_time_html(value: chrono::DateTime<chrono::Utc>, time: &TimeContext) -> String {
     DateTimeToken::instant_in_unix(time, value.timestamp(), DateTimeFormat::DateTime)
         .expect("report timestamp must fit into a Telegram timestamp")
@@ -674,18 +302,6 @@ fn format_time_rich(value: chrono::DateTime<chrono::Utc>, time: &TimeContext) ->
     DateTimeToken::instant_in_unix(time, value.timestamp(), DateTimeFormat::DateTime)
         .expect("report timestamp must fit into a Telegram timestamp")
         .to_rich_text()
-}
-
-fn truncate(value: &str, max_chars: usize) -> String {
-    let value = value.trim();
-    if value.chars().count() <= max_chars {
-        return value.to_owned();
-    }
-    value
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .chain(['…'])
-        .collect()
 }
 
 #[cfg(test)]
@@ -750,7 +366,11 @@ mod tests {
             audit_primary_risk_class: None,
             audit_risk_labels: None,
             audit_risk_reasons: None,
+            profile_summary: String::new(),
+            activity_summary: String::new(),
+            spam_summary: String::new(),
         }
+        .with_summaries(&test_time())
     }
 
     #[test]
@@ -886,6 +506,7 @@ mod tests {
             "Only one observed chat message",
             "New user only comments under channel posts"
         ]));
+        let card = card.with_summaries(&test_time());
 
         let serialized = serde_json::to_string(&render_report(&card, &test_time()))
             .expect("serialize rich report");
@@ -963,7 +584,7 @@ mod tests {
         card.target_text = Some("цитата <b>& \"кавычки\"".to_owned());
         card.profile_bio = Some("bio <i>& \"x\"".to_owned());
         card.profile_first_name = Some("<Target&>".to_owned());
-        card
+        card.with_summaries(&test_time())
     }
 
     #[test]
@@ -997,7 +618,8 @@ mod tests {
         card.reply_count = Some(0);
         card.link_count = None;
         card.media_count = Some(4);
-        let summary = activity_summary(&card, &test_time());
+        let card = card.with_summaries(&test_time());
+        let summary = &card.activity_summary;
         assert!(summary.contains("сообщений: нет данных"), "{summary}");
         assert!(summary.contains("ответов: 0"), "{summary}");
         assert!(summary.contains("ссылок: нет данных"), "{summary}");
@@ -1005,6 +627,7 @@ mod tests {
     }
     #[test]
     fn compact_json_humanizes_objects_and_scalars() {
+        use crate::features::reports::repo::compact_json;
         let object = json!({"crypto": 3});
         assert_eq!(
             compact_json(Some(&object), 180).as_deref(),

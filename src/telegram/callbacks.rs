@@ -324,6 +324,7 @@ async fn handle_report_callback(
         action,
         actor_id,
         state.config.avatar_embeddings_enabled,
+        &state.render_time,
     )
     .await
     {
@@ -337,7 +338,7 @@ async fn handle_report_callback(
                 .text(text)
                 .await?;
             if let Some(message) = query.regular_message() {
-                match reports::load_report(&state.pool, report_id).await {
+                match reports::load_report(&state.pool, report_id, &state.render_time).await {
                     Ok(card) => {
                         if let Err(err) = bot
                             .inner()
