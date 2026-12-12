@@ -473,6 +473,9 @@ async fn handle_notspam_command(
         owner_id: state.config.owner_telegram_id,
         reviewer_ids: state.config.reviewer_user_ids(),
         live_admin,
+        actor_privileged: false,
+        actor_can_restrict: false,
+        bot_can_restrict: false,
     };
     use crate::features::permissions::LiveAdminStatus;
     let resource = crate::features::permissions::Resource::NotSpamTarget {
