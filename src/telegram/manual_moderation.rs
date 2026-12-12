@@ -1021,6 +1021,78 @@ async fn apply_batch_warnings(
     Ok(BatchOutcome(outcomes))
 }
 
+/// Telegram-эффекты revoke-пути: ban снимается unban-вызовом, mute —
+/// восстановлением chat-default прав (снимок получает из бота перед
+/// батчем, как раньше). Классификация — единый `telegram_outcome_unknown`.
+struct RevokeEffectPort<'a> {
+    bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    default_permissions: Option<ChatPermissions>,
+}
+
+#[async_trait::async_trait]
+impl crate::features::manual_moderation::TelegramEffectPort for RevokeEffectPort<'_> {
+    async fn apply_mute(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> crate::features::manual_moderation::EffectOutcome {
+        let inner = crate::telegram::restriction_port::TeloxideRestrictionPort::new(
+            self.bot.inner(),
+            self.chat_id,
+        );
+        crate::features::manual_moderation::TelegramEffectPort::apply_mute(
+            &inner,
+            target_user_id,
+            expires_at,
+        )
+        .await
+    }
+
+    async fn apply_ban(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> crate::features::manual_moderation::EffectOutcome {
+        let inner = crate::telegram::restriction_port::TeloxideRestrictionPort::new(
+            self.bot.inner(),
+            self.chat_id,
+        );
+        crate::features::manual_moderation::TelegramEffectPort::apply_ban(
+            &inner,
+            target_user_id,
+            expires_at,
+        )
+        .await
+    }
+
+    async fn clear_restriction(
+        &self,
+        target_user_id: i64,
+        action: &str,
+    ) -> crate::features::manual_moderation::EffectOutcome {
+        use crate::features::manual_moderation::EffectOutcome;
+        match clear_restriction(
+            self.bot,
+            self.chat_id,
+            target_user_id,
+            action,
+            self.default_permissions.clone(),
+        )
+        .await
+        {
+            Ok(()) => EffectOutcome::Applied,
+            Err(error) => {
+                if telegram_outcome_unknown(&error) {
+                    EffectOutcome::Unknown
+                } else {
+                    EffectOutcome::Rejected
+                }
+            }
+        }
+    }
+}
+
 async fn revoke_restrictions(
     context: BatchContext<'_>,
     targets: &[Target],
@@ -1048,113 +1120,85 @@ async fn revoke_restrictions(
         None
     };
     reverify_live_usernames(bot, chat_id, targets).await?;
-    let claimed = manual_moderation::claim_restriction_revokes_batch(
-        pool,
+    let target_user_ids: Vec<i64> = targets.iter().map(|target| target.user_id).collect();
+    let store = manual_moderation::PgModerationStore::new(pool.clone());
+    let telegram = RevokeEffectPort {
+        bot,
+        chat_id,
+        default_permissions: default_permissions.clone(),
+    };
+    let executed = manual_moderation::execute_revoke_batch(
+        &store,
+        &telegram,
         batch_id,
         chat_id.0,
-        &targets
-            .iter()
-            .map(|target| target.user_id)
-            .collect::<Vec<_>>(),
+        &target_user_ids,
         actor_id,
         expected_action,
+        reason,
     )
     .await?;
-    let mut outcomes = Vec::new();
-    for (target, prepared) in targets.iter().zip(claimed) {
-        let Some(prepared) = prepared else {
-            outcomes.push(OutcomeLine::person_suffix(
-                target.user_id,
-                target.requested_username().map(str::to_owned),
-                " — активная мера бота не найдена".to_string(),
-            ));
-            continue;
-        };
-        let action = prepared.action;
-        match prepared.operation_status.as_str() {
-            "succeeded" => {
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
+    let username_of = |user_id: i64| target_username(targets, user_id);
+    let outcomes: Vec<OutcomeLine> = executed
+        .into_iter()
+        .map(|outcome| match outcome {
+            manual_moderation::RevokeOutcome::NoActiveMeasure { user_id } => {
+                OutcomeLine::person_suffix(
+                    user_id,
+                    username_of(user_id),
+                    " — активная мера бота не найдена".to_string(),
+                )
+            }
+            manual_moderation::RevokeOutcome::AlreadyRevoked { user_id } => {
+                OutcomeLine::person_suffix(
+                    user_id,
+                    username_of(user_id),
                     " — ограничение уже снято".to_string(),
-                ));
-                continue;
+                )
             }
-            "failed" => {
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
+            manual_moderation::RevokeOutcome::PreviouslyFailed { user_id } => {
+                OutcomeLine::person_suffix(
+                    user_id,
+                    username_of(user_id),
                     " — Telegram отклонил снятие".to_string(),
-                ));
-                continue;
+                )
             }
-            "unknown" | "processing" => {
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
-                    " — исход Telegram неизвестен; повтор запрещён".to_string(),
-                ));
-                continue;
-            }
-            "pending" => {}
-            status => {
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
+            manual_moderation::RevokeOutcome::Uncertain { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                username_of(user_id),
+                " — исход Telegram неизвестен; повтор запрещён".to_string(),
+            ),
+            manual_moderation::RevokeOutcome::UnsupportedStatus { user_id, status } => {
+                OutcomeLine::person_suffix(
+                    user_id,
+                    username_of(user_id),
                     format!(" — неподдерживаемое состояние операции {status}"),
-                ));
-                continue;
-            }
-        }
-        if !manual_moderation::start_restriction_revoke(pool, prepared.operation_id).await? {
-            outcomes.push(OutcomeLine::person_suffix(
-                target.user_id,
-                target.requested_username().map(str::to_owned),
-                " — снятие уже запущено другим обработчиком".to_string(),
-            ));
-            continue;
-        }
-        match clear_restriction(
-            bot,
-            chat_id,
-            target.user_id,
-            &action.action,
-            default_permissions.clone(),
-        )
-        .await
-        {
-            Ok(()) => {
-                manual_moderation::finish_restriction_revoke(
-                    pool, batch_id, action.id, actor_id, true, false, reason,
                 )
-                .await?;
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
-                    " — ограничение снято".to_string(),
-                ));
             }
-            Err(error) => {
-                let unknown = telegram_outcome_unknown(&error);
-                manual_moderation::finish_restriction_revoke(
-                    pool, batch_id, action.id, actor_id, false, unknown, reason,
+            manual_moderation::RevokeOutcome::AlreadyRunning { user_id } => {
+                OutcomeLine::person_suffix(
+                    user_id,
+                    username_of(user_id),
+                    " — снятие уже запущено другим обработчиком".to_string(),
                 )
-                .await?;
-                outcomes.push(OutcomeLine::person_suffix(
-                    target.user_id,
-                    target.requested_username().map(str::to_owned),
-                    format!(
-                        " — {}",
-                        if unknown {
-                            "результат Telegram неизвестен"
-                        } else {
-                            "Telegram отклонил снятие"
-                        }
-                    ),
-                ));
             }
-        }
-    }
+            manual_moderation::RevokeOutcome::Revoked { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                username_of(user_id),
+                " — ограничение снято".to_string(),
+            ),
+            manual_moderation::RevokeOutcome::Rejected { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                username_of(user_id),
+                " — Telegram отклонил снятие".to_string(),
+            ),
+            manual_moderation::RevokeOutcome::Unknown { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                username_of(user_id),
+                " — результат Telegram неизвестен".to_string(),
+            ),
+        })
+        .collect();
     Ok(BatchOutcome(outcomes))
 }
 

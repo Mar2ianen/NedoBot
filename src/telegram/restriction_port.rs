@@ -59,6 +59,26 @@ impl TelegramEffectPort for TeloxideRestrictionPort<'_> {
             .map(|_| EffectOutcome::Applied)
             .unwrap_or_else(|error| classify_telegram_error(&error))
     }
+
+    async fn clear_restriction(&self, target_user_id: i64, action: &str) -> EffectOutcome {
+        // Этот порт не несёт chat-default прав для mute-снятия: revoke-путь
+        // использует выделенный адаптер с default_permissions. Для ban
+        // снятие не требует прав чата.
+        if action == "ban" {
+            use teloxide::payloads::UnbanChatMemberSetters;
+            match self
+                .bot
+                .unban_chat_member(self.chat_id, UserId(target_user_id as u64))
+                .only_if_banned(true)
+                .await
+            {
+                Ok(_) => EffectOutcome::Applied,
+                Err(error) => classify_telegram_error(&error),
+            }
+        } else {
+            EffectOutcome::Rejected
+        }
+    }
 }
 
 /// Restrict a member to an explicit permission set (captcha restore
