@@ -51,6 +51,238 @@ impl CommandKind {
     }
 }
 
+/// Typed sanction kind. Serializes to the exact strings stored in
+/// `manual_moderation_actions.action` since the first migration; those
+/// strings are the compatibility contract this enum pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SanctionKind {
+    Mute,
+    Ban,
+    Warn,
+    AutoMute,
+}
+
+impl SanctionKind {
+    pub const ALL: [Self; 4] = [Self::Mute, Self::Ban, Self::Warn, Self::AutoMute];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mute => "mute",
+            Self::Ban => "ban",
+            Self::Warn => "warn",
+            Self::AutoMute => "auto_mute",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    /// Command kinds that map onto a sanction. `AutoMute` is an internal
+    /// warn-escalation kind, never a command.
+    pub fn from_command_kind(kind: CommandKind) -> Option<Self> {
+        match kind {
+            CommandKind::Mute => Some(Self::Mute),
+            CommandKind::Ban => Some(Self::Ban),
+            CommandKind::Warn => Some(Self::Warn),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle status of one sanction action row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionStatus {
+    Pending,
+    Processing,
+    Applied,
+    Failed,
+    Unknown,
+    Revoked,
+    Superseded,
+    Expired,
+}
+
+impl ActionStatus {
+    pub const ALL: [Self; 8] = [
+        Self::Pending,
+        Self::Processing,
+        Self::Applied,
+        Self::Failed,
+        Self::Unknown,
+        Self::Revoked,
+        Self::Superseded,
+        Self::Expired,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Applied => "applied",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Revoked => "revoked",
+            Self::Superseded => "superseded",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
+/// Kind of one durable operation intent (external Telegram effect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationKind {
+    Apply,
+    Revoke,
+    Undo,
+    Restore,
+    /// Historical rows from the operations migration; never written by
+    /// current code, kept so `from_db_str` covers every stored value.
+    Legacy,
+}
+
+impl OperationKind {
+    pub const ALL: [Self; 5] = [
+        Self::Apply,
+        Self::Revoke,
+        Self::Undo,
+        Self::Restore,
+        Self::Legacy,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Revoke => "revoke",
+            Self::Undo => "undo",
+            Self::Restore => "restore",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+}
+
+/// Lifecycle status of one operation intent row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationStatus {
+    Pending,
+    Processing,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+impl OperationStatus {
+    pub const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Processing,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
+/// Lifecycle status of one moderation batch row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BatchStatus {
+    Accepted,
+    Prepared,
+    Running,
+    Completed,
+    Unknown,
+}
+
+impl BatchStatus {
+    pub const ALL: [Self; 5] = [
+        Self::Accepted,
+        Self::Prepared,
+        Self::Running,
+        Self::Completed,
+        Self::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Prepared => "prepared",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
+/// Append-only audit event kind (`manual_moderation_events.event`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditEventKind {
+    Requested,
+    Applied,
+    Failed,
+    Unknown,
+    Revoked,
+    Superseded,
+    UndoSkipped,
+}
+
+impl AuditEventKind {
+    pub const ALL: [Self; 7] = [
+        Self::Requested,
+        Self::Applied,
+        Self::Failed,
+        Self::Unknown,
+        Self::Revoked,
+        Self::Superseded,
+        Self::UndoSkipped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Applied => "applied",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Revoked => "revoked",
+            Self::Superseded => "superseded",
+            Self::UndoSkipped => "undo_skipped",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+}
+
 pub fn should_escalate_warning(active_count: i64, has_active_restriction: bool) -> bool {
     active_count >= WARNING_MUTE_THRESHOLD && !has_active_restriction
 }
@@ -569,6 +801,121 @@ mod tests {
             requested_username: Some("@Alice".to_owned()),
         };
         assert_eq!(numeric.requested_username(), None);
+    }
+
+    /// Characterization pins: enum serialization must stay byte-identical
+    /// to the strings the existing schema and queries use.
+    #[test]
+    fn sanction_kind_serialization_is_pinned_to_stored_strings() {
+        let pinned = [
+            (SanctionKind::Mute, "mute"),
+            (SanctionKind::Ban, "ban"),
+            (SanctionKind::Warn, "warn"),
+            (SanctionKind::AutoMute, "auto_mute"),
+        ];
+        assert_eq!(SanctionKind::ALL.len(), pinned.len());
+        for (kind, stored) in pinned {
+            assert_eq!(kind.as_str(), stored);
+            assert_eq!(SanctionKind::from_db_str(stored), Some(kind));
+        }
+        for unknown in ["", "MUTE", "Mute", "kick", "mute ", " unmute"] {
+            assert_eq!(SanctionKind::from_db_str(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(
+            SanctionKind::from_command_kind(CommandKind::Mute),
+            Some(SanctionKind::Mute)
+        );
+        assert_eq!(
+            SanctionKind::from_command_kind(CommandKind::Ban),
+            Some(SanctionKind::Ban)
+        );
+        assert_eq!(
+            SanctionKind::from_command_kind(CommandKind::Warn),
+            Some(SanctionKind::Warn)
+        );
+        assert_eq!(SanctionKind::from_command_kind(CommandKind::Undo), None);
+        assert_eq!(SanctionKind::from_command_kind(CommandKind::Unwarn), None);
+    }
+
+    #[test]
+    fn status_enums_serialization_is_pinned_to_stored_strings() {
+        let actions = [
+            (ActionStatus::Pending, "pending"),
+            (ActionStatus::Processing, "processing"),
+            (ActionStatus::Applied, "applied"),
+            (ActionStatus::Failed, "failed"),
+            (ActionStatus::Unknown, "unknown"),
+            (ActionStatus::Revoked, "revoked"),
+            (ActionStatus::Superseded, "superseded"),
+            (ActionStatus::Expired, "expired"),
+        ];
+        assert_eq!(ActionStatus::ALL.len(), actions.len());
+        for (status, stored) in actions {
+            assert_eq!(status.as_str(), stored);
+            assert_eq!(ActionStatus::from_db_str(stored), Some(status));
+        }
+
+        let operations = [
+            (OperationKind::Apply, "apply"),
+            (OperationKind::Revoke, "revoke"),
+            (OperationKind::Undo, "undo"),
+            (OperationKind::Restore, "restore"),
+            (OperationKind::Legacy, "legacy"),
+        ];
+        assert_eq!(OperationKind::ALL.len(), operations.len());
+        for (kind, stored) in operations {
+            assert_eq!(kind.as_str(), stored);
+            assert_eq!(OperationKind::from_db_str(stored), Some(kind));
+        }
+
+        let operation_statuses = [
+            (OperationStatus::Pending, "pending"),
+            (OperationStatus::Processing, "processing"),
+            (OperationStatus::Succeeded, "succeeded"),
+            (OperationStatus::Failed, "failed"),
+            (OperationStatus::Unknown, "unknown"),
+        ];
+        assert_eq!(OperationStatus::ALL.len(), operation_statuses.len());
+        for (status, stored) in operation_statuses {
+            assert_eq!(status.as_str(), stored);
+            assert_eq!(OperationStatus::from_db_str(stored), Some(status));
+        }
+
+        let batches = [
+            (BatchStatus::Accepted, "accepted"),
+            (BatchStatus::Prepared, "prepared"),
+            (BatchStatus::Running, "running"),
+            (BatchStatus::Completed, "completed"),
+            (BatchStatus::Unknown, "unknown"),
+        ];
+        assert_eq!(BatchStatus::ALL.len(), batches.len());
+        for (status, stored) in batches {
+            assert_eq!(status.as_str(), stored);
+            assert_eq!(BatchStatus::from_db_str(stored), Some(status));
+        }
+
+        let events = [
+            (AuditEventKind::Requested, "requested"),
+            (AuditEventKind::Applied, "applied"),
+            (AuditEventKind::Failed, "failed"),
+            (AuditEventKind::Unknown, "unknown"),
+            (AuditEventKind::Revoked, "revoked"),
+            (AuditEventKind::Superseded, "superseded"),
+            (AuditEventKind::UndoSkipped, "undo_skipped"),
+        ];
+        assert_eq!(AuditEventKind::ALL.len(), events.len());
+        for (kind, stored) in events {
+            assert_eq!(kind.as_str(), stored);
+            assert_eq!(AuditEventKind::from_db_str(stored), Some(kind));
+        }
+
+        for unknown in ["", "APPLIED", "done", "pending "] {
+            assert_eq!(ActionStatus::from_db_str(unknown), None, "{unknown:?}");
+            assert_eq!(OperationStatus::from_db_str(unknown), None, "{unknown:?}");
+            assert_eq!(BatchStatus::from_db_str(unknown), None, "{unknown:?}");
+            assert_eq!(AuditEventKind::from_db_str(unknown), None, "{unknown:?}");
+            assert_eq!(OperationKind::from_db_str(unknown), None, "{unknown:?}");
+        }
     }
 
     #[test]

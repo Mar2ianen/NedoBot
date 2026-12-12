@@ -3,7 +3,10 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 
-use super::types::{BatchRequestSnapshot, WARNING_TTL, should_escalate_warning};
+use super::types::{
+    ActionStatus, AuditEventKind, BatchRequestSnapshot, BatchStatus, OperationKind,
+    OperationStatus, SanctionKind, WARNING_TTL, should_escalate_warning,
+};
 
 const ACTION_LEASE: ChronoDuration = ChronoDuration::minutes(2);
 
@@ -21,6 +24,16 @@ pub struct ActionRecord {
     pub expires_at: Option<DateTime<Utc>>,
     pub supersedes_action_id: Option<i64>,
     pub automatic: bool,
+}
+
+impl ActionRecord {
+    pub fn action_kind(&self) -> Option<SanctionKind> {
+        SanctionKind::from_db_str(&self.action)
+    }
+
+    pub fn status_kind(&self) -> Option<ActionStatus> {
+        ActionStatus::from_db_str(&self.status)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,11 +167,11 @@ pub async fn claim_batch(pool: &PgPool, batch_id: i64) -> anyhow::Result<BatchCl
     .bind(batch_id)
     .fetch_one(&mut *tx)
     .await?;
-    if row.0 == "completed" {
+    if BatchStatus::from_db_str(&row.0) == Some(BatchStatus::Completed) {
         tx.commit().await?;
         return Ok(BatchClaim::Finished(row.1));
     }
-    if row.0 == "unknown" {
+    if BatchStatus::from_db_str(&row.0) == Some(BatchStatus::Unknown) {
         let resumable_work: bool = sqlx::query_scalar(
             r#"select exists (
                  select 1 from manual_moderation_actions where batch_id = $1 and status = 'pending'
@@ -583,18 +596,20 @@ async fn prepare_action_locked(
     .fetch_optional(&mut **tx)
     .await?;
 
-    if action == "mute"
-        && active_restriction
-            .as_ref()
-            .is_some_and(|(_, current)| current == "ban")
+    let action_kind = SanctionKind::from_db_str(action);
+    if action_kind == Some(SanctionKind::Mute)
+        && active_restriction.as_ref().is_some_and(|(_, current)| {
+            SanctionKind::from_db_str(current) == Some(SanctionKind::Ban)
+        })
     {
         anyhow::bail!("пользователь забанен; сначала сними бан командой /unban");
     }
-    if action == "auto_mute" && active_restriction.is_some() {
+    if action_kind == Some(SanctionKind::AutoMute) && active_restriction.is_some() {
         return Ok(None);
     }
 
-    let expires_at = expires_at.or_else(|| (action == "warn").then(|| Utc::now() + WARNING_TTL));
+    let expires_at = expires_at
+        .or_else(|| (action_kind == Some(SanctionKind::Warn)).then(|| Utc::now() + WARNING_TTL));
     let action_id: i64 = sqlx::query_scalar(
         r#"insert into manual_moderation_actions
                (batch_id, chat_id, target_user_id, actor_user_id, action, reason,
@@ -618,11 +633,12 @@ async fn prepare_action_locked(
     .fetch_one(&mut **tx)
     .await?;
 
-    let operation_status = if initial_status == "processing" {
-        "processing"
-    } else {
-        "pending"
-    };
+    let operation_status =
+        if ActionStatus::from_db_str(initial_status) == Some(ActionStatus::Processing) {
+            OperationStatus::Processing.as_str()
+        } else {
+            OperationStatus::Pending.as_str()
+        };
     sqlx::query(
         r#"insert into manual_moderation_operations
                (batch_id, action_id, chat_id, target_user_id, actor_user_id,
@@ -647,7 +663,7 @@ async fn prepare_action_locked(
         chat_id,
         Some(target_user_id),
         actor_user_id,
-        "requested",
+        AuditEventKind::Requested,
         reason,
         None,
     )
@@ -691,7 +707,7 @@ pub async fn mark_action_succeeded(pool: &PgPool, action_id: i64) -> anyhow::Res
             action.chat_id,
             Some(action.target_user_id),
             action.actor_user_id,
-            "superseded",
+            AuditEventKind::Superseded,
             action.reason.as_deref(),
             Some("replaced by a newer confirmed restriction"),
         )
@@ -716,7 +732,7 @@ pub async fn mark_action_succeeded(pool: &PgPool, action_id: i64) -> anyhow::Res
         action.chat_id,
         Some(action.target_user_id),
         action.actor_user_id,
-        "applied",
+        AuditEventKind::Applied,
         action.reason.as_deref(),
         None,
     )
@@ -731,7 +747,11 @@ pub async fn mark_action_failed(
     unknown: bool,
     details: &str,
 ) -> anyhow::Result<()> {
-    let status = if unknown { "unknown" } else { "failed" };
+    let (status, event_kind) = if unknown {
+        ("unknown", AuditEventKind::Unknown)
+    } else {
+        ("failed", AuditEventKind::Failed)
+    };
     let mut tx = pool.begin().await?;
     let action = load_action(&mut tx, action_id).await?;
     let operation_changed = sqlx::query(
@@ -762,7 +782,7 @@ pub async fn mark_action_failed(
         action.chat_id,
         Some(action.target_user_id),
         action.actor_user_id,
-        status,
+        event_kind,
         action.reason.as_deref(),
         Some(details),
     )
@@ -888,7 +908,7 @@ pub async fn add_warnings_batch(
             .bind(format!("{} seconds", ttl.as_secs()))
             .fetch_one(&mut *tx)
             .await?;
-            for event in ["requested", "applied"] {
+            for event in [AuditEventKind::Requested, AuditEventKind::Applied] {
                 insert_event(
                     &mut tx,
                     batch_id,
@@ -1042,7 +1062,7 @@ pub async fn revoke_warnings(
             chat_id,
             Some(target_user_id),
             actor_user_id,
-            "revoked",
+            AuditEventKind::Revoked,
             revoke_reason.or(reason.as_deref()),
             Some("revoked by /unwarn"),
         )
@@ -1194,13 +1214,16 @@ pub async fn claim_undo_action(
         tx.commit().await?;
         return Ok(UndoClaim::Conflict);
     }
-    if current.status != "applied" && !(current.status == "revoked" && was_revoked_by_target_batch)
+    if current.status_kind() != Some(ActionStatus::Applied)
+        && !(current.status_kind() == Some(ActionStatus::Revoked) && was_revoked_by_target_batch)
     {
         tx.commit().await?;
         return Ok(UndoClaim::Conflict);
     }
 
-    if current.status == "revoked" && current.action == "warn" {
+    if current.status_kind() == Some(ActionStatus::Revoked)
+        && current.action_kind() == Some(SanctionKind::Warn)
+    {
         sqlx::query("update manual_moderation_actions set status = 'applied' where id = $1 and status = 'revoked'")
             .bind(action_id)
             .execute(&mut *tx)
@@ -1212,7 +1235,7 @@ pub async fn claim_undo_action(
             current.chat_id,
             Some(current.target_user_id),
             actor_user_id,
-            "applied",
+            AuditEventKind::Applied,
             current.reason.as_deref(),
             Some("restored by /undo"),
         )
@@ -1221,7 +1244,7 @@ pub async fn claim_undo_action(
         return Ok(UndoClaim::WarningRestored);
     }
 
-    if current.action == "warn" {
+    if current.action_kind() == Some(SanctionKind::Warn) {
         sqlx::query("update manual_moderation_actions set status = 'revoked' where id = $1")
             .bind(action_id)
             .execute(&mut *tx)
@@ -1233,7 +1256,7 @@ pub async fn claim_undo_action(
             current.chat_id,
             Some(current.target_user_id),
             actor_user_id,
-            "revoked",
+            AuditEventKind::Revoked,
             current.reason.as_deref(),
             Some("revoked by /undo"),
         )
@@ -1254,15 +1277,17 @@ pub async fn claim_undo_action(
     .await?;
     if let Some((operation_kind, status)) = existing_operation {
         tx.commit().await?;
-        return Ok(if status == "pending" {
-            if operation_kind == "restore" {
-                UndoClaim::RestrictionReapplyClaimed
+        return Ok(
+            if OperationStatus::from_db_str(&status) == Some(OperationStatus::Pending) {
+                if OperationKind::from_db_str(&operation_kind) == Some(OperationKind::Restore) {
+                    UndoClaim::RestrictionReapplyClaimed
+                } else {
+                    UndoClaim::RestrictionClaimed
+                }
             } else {
-                UndoClaim::RestrictionClaimed
-            }
-        } else {
-            UndoClaim::Conflict
-        });
+                UndoClaim::Conflict
+            },
+        );
     }
 
     let inflight_operation: bool = sqlx::query_scalar(
@@ -1285,7 +1310,7 @@ pub async fn claim_undo_action(
         return Ok(UndoClaim::Conflict);
     }
 
-    if current.status == "revoked" {
+    if current.status_kind() == Some(ActionStatus::Revoked) {
         let active_restriction: bool = sqlx::query_scalar(
             r#"select exists (
                  select 1 from manual_moderation_actions
@@ -1322,7 +1347,7 @@ pub async fn claim_undo_action(
             current.chat_id,
             Some(current.target_user_id),
             actor_user_id,
-            "requested",
+            AuditEventKind::Requested,
             current.reason.as_deref(),
             Some("restore revoked restriction requested"),
         )
@@ -1367,7 +1392,7 @@ pub async fn claim_undo_action(
         current.chat_id,
         Some(current.target_user_id),
         actor_user_id,
-        "requested",
+        AuditEventKind::Requested,
         current.reason.as_deref(),
         Some("undo requested"),
     )
@@ -1517,13 +1542,13 @@ pub async fn finish_undo(
         Some(action.target_user_id),
         actor_user_id,
         if unknown {
-            "unknown"
+            AuditEventKind::Unknown
         } else if succeeded && reapply {
-            "applied"
+            AuditEventKind::Applied
         } else if succeeded {
-            "revoked"
+            AuditEventKind::Revoked
         } else {
-            "undo_skipped"
+            AuditEventKind::UndoSkipped
         },
         action.reason.as_deref(),
         None,
@@ -1554,7 +1579,9 @@ pub async fn claim_restriction_revoke(
     .into_iter()
     .next()
     .flatten();
-    let Some(prepared) = prepared.filter(|prepared| prepared.operation_status == "pending") else {
+    let Some(prepared) = prepared.filter(|prepared| {
+        OperationStatus::from_db_str(&prepared.operation_status) == Some(OperationStatus::Pending)
+    }) else {
         return Ok(None);
     };
     if !start_restriction_revoke(pool, prepared.operation_id).await? {
@@ -1660,9 +1687,11 @@ pub async fn claim_restriction_revokes_batch(
         .fetch_optional(&mut *tx)
         .await?
         .filter(|action| {
+            let expected_kind = SanctionKind::from_db_str(expected_action);
             expected_action == "any"
-                || (expected_action == "mute" && action.action != "ban")
-                || action.action == expected_action
+                || (expected_kind == Some(SanctionKind::Mute)
+                    && action.action_kind() != Some(SanctionKind::Ban))
+                || (expected_kind.is_some() && action.action_kind() == expected_kind)
         });
         if let Some(action) = action {
             let operation_id: i64 = sqlx::query_scalar(
@@ -1686,7 +1715,7 @@ pub async fn claim_restriction_revokes_batch(
                 chat_id,
                 Some(*target_user_id),
                 actor_user_id,
-                "requested",
+                AuditEventKind::Requested,
                 action.reason.as_deref(),
                 Some("restriction revoke requested"),
             )
@@ -1796,11 +1825,11 @@ pub async fn finish_restriction_revoke(
         Some(action.target_user_id),
         actor_user_id,
         if succeeded {
-            "revoked"
+            AuditEventKind::Revoked
         } else if unknown {
-            "unknown"
+            AuditEventKind::Unknown
         } else {
-            "failed"
+            AuditEventKind::Failed
         },
         revoke_reason.or(action.reason.as_deref()),
         Some("restriction revoke"),
@@ -1904,7 +1933,7 @@ async fn insert_event(
     chat_id: i64,
     target_user_id: Option<i64>,
     actor_user_id: i64,
-    event: &str,
+    event: AuditEventKind,
     reason: Option<&str>,
     details: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -1918,7 +1947,7 @@ async fn insert_event(
     .bind(chat_id)
     .bind(target_user_id)
     .bind(actor_user_id)
-    .bind(event)
+    .bind(event.as_str())
     .bind(reason)
     .bind(details)
     .execute(&mut **tx)
