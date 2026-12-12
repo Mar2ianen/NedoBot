@@ -1,0 +1,1 @@
+<table bordered striped><tr><td>1</td><td><a href="https://t.me/artem">&lt;Имя&amp;&gt;</a></td><td><strong>12</strong> вхождений</td></tr><tr><td>2</td><td><a href="tg://user?id=9">Без ника</a></td><td><strong>3</strong> вхождений</td></tr></table>
