@@ -60,7 +60,6 @@ pub struct StatsStrings {
     // Bot comments block.
     pub bot_comments_title: &'static str,
     // User card.
-    pub user_stats_title: &'static str,
     pub profile_not_found_title: &'static str,
     pub user_not_found_hint: &'static str,
     pub user_target_hint: &'static str,
@@ -206,7 +205,6 @@ impl StatsStrings {
             links_unit_short: "ссылок",
             media_unit_short: "медиа",
             bot_comments_title: "Комменты бота",
-            user_stats_title: "Статистика пользователя",
             profile_not_found_title: "Профиль не найден",
             user_not_found_hint: "Не нашёл пользователя. Используй id, username из уже виденных ботом пользователей или reply на сообщение.",
             user_target_hint: "Не понял, кого смотреть. Отправь команду обычным сообщением, ответь ей на сообщение пользователя или передай id/username.",
@@ -366,7 +364,6 @@ impl StatsStrings {
             links_unit_short: "links",
             media_unit_short: "media",
             bot_comments_title: "Bot comments",
-            user_stats_title: "User stats",
             profile_not_found_title: "Profile not found",
             user_not_found_hint: "User not found. Use an id, a username the bot has already seen, or reply to a message.",
             user_target_hint: "Unclear whose stats to show. Send the command as a plain message, reply it to a user message, or pass an id/username.",
@@ -472,7 +469,6 @@ mod tests {
             strings.messages,
             strings.top_writers,
             strings.quiet_ones,
-            strings.user_stats_title,
             strings.moderation_line,
         ] {
             assert!(!label.trim().is_empty());
