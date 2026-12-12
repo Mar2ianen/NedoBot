@@ -624,6 +624,8 @@ pub async fn is_admin_callback_actor(
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask: crate::features::permissions::AskFacts::default(),
         },
     )

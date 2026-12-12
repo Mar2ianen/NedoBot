@@ -529,6 +529,8 @@ pub(super) async fn authorize_actor(
         actor_privileged: actor_member.kind.is_privileged(),
         actor_can_restrict: actor_member.kind.can_restrict_members(),
         bot_can_restrict,
+        mcp_scope_matches: false,
+        mcp_public_enabled: false,
         ask: crate::features::permissions::AskFacts::default(),
     };
     // Phase 1: actor facts only. The bot's rights are fetched lazily,

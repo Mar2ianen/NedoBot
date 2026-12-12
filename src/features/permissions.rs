@@ -23,6 +23,18 @@
 //! `evidence_unavailable = true` unless a configured identity already
 //! allowed the action in the first phase.
 
+/// Which MCP transport a call arrived over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpSurface {
+    /// Local stdio child process (Ask subprocess fallback).
+    StdioChild,
+    /// Public Streamable HTTP (anonymous network caller).
+    HttpPublic,
+    /// In-process Ask calls via DI.
+    #[default]
+    InProcessAsk,
+}
+
 /// Who is asking. Supplied by the transport/authentication layer; this
 /// module does not verify it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +46,10 @@ pub enum AuthenticatedSubject {
     /// The bot itself acting as a service principal (workers, workers'
     /// automated moderation). Distinct from a bot *account* in `from`.
     BotSelf { user_id: i64 },
+    /// An MCP transport caller. MCP surfaces authenticate by process /
+    /// network configuration, not by a Telegram user; the transport is
+    /// carried for audit, the read decision itself is scope-based.
+    McpAnonymous { surface: McpSurface },
     /// No authenticated subject could be established.
     Missing,
 }
@@ -45,7 +61,7 @@ impl AuthenticatedSubject {
     pub fn telegram_user_id(self) -> Option<i64> {
         match self {
             Self::TelegramUser { user_id, .. } | Self::BotSelf { user_id } => Some(user_id),
-            Self::TelegramAnonymousChat { .. } | Self::Missing => None,
+            Self::TelegramAnonymousChat { .. } | Self::Missing | Self::McpAnonymous { .. } => None,
         }
     }
 }
@@ -78,6 +94,10 @@ pub enum Action {
     ForgetMemory,
     /// `/chat_note` / `/user_note` write by a chat administrator/owner.
     WriteNote,
+    /// Any canonical MCP read tool call (scope is the authorization).
+    McpReadTool,
+    /// Exposing the public HTTP MCP surface at startup.
+    McpPublicHttp,
 }
 
 /// The object the action applies to. Identifiers only; loading the object
@@ -103,6 +123,8 @@ pub enum Resource {
     AskConversation {
         chat_id: i64,
     },
+    /// The reviewed MCP read model as a whole.
+    McpReadModel,
 }
 
 /// Where the decision applies. The distinction between the chat holding a
@@ -164,6 +186,11 @@ pub struct PolicyFacts<'a> {
     pub actor_can_restrict: bool,
     pub bot_can_restrict: bool,
     pub ask: AskFacts<'a>,
+    /// MCP facts: catalog scope still equals the runtime scope the API
+    /// was constructed with (checked at construction and rechecked by
+    /// adapters through `ChatReadApi::scope_matches_catalog`).
+    pub mcp_scope_matches: bool,
+    pub mcp_public_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +213,13 @@ pub enum DenyReason {
     NotPrivateAskUser,
     /// Ask is disabled or the chat does not allow it.
     AskDisabledOrChatNotAllowed,
+    /// MCP catalog scope no longer matches the runtime scope.
+    McpScopeMismatch,
+    /// Public HTTP MCP surface is not enabled by configuration.
+    McpPublicDisabled,
+    /// Subject kind cannot use this action's surface (e.g. a Telegram
+    /// user subject on an MCP-transport action).
+    SubjectKindMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,10 +271,47 @@ pub fn decide(
     _scope: &Scope,
     facts: &PolicyFacts<'_>,
 ) -> PolicyDecision {
+    // MCP subjects skip the Telegram-user pre-checks below: their
+    // authorization is scope/configuration based, decided in the MCP arms.
+    if let AuthenticatedSubject::McpAnonymous { .. } = subject {
+        return match action {
+            Action::McpReadTool => {
+                if facts.mcp_scope_matches {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Deny {
+                        reason: DenyReason::McpScopeMismatch,
+                        evidence_unavailable: false,
+                    }
+                }
+            }
+            Action::McpPublicHttp => {
+                if !facts.mcp_public_enabled {
+                    PolicyDecision::Deny {
+                        reason: DenyReason::McpPublicDisabled,
+                        evidence_unavailable: false,
+                    }
+                } else if facts.mcp_scope_matches {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Deny {
+                        reason: DenyReason::McpScopeMismatch,
+                        evidence_unavailable: false,
+                    }
+                }
+            }
+            _ => PolicyDecision::Deny {
+                reason: DenyReason::AnonymousOrMissingActor,
+                evidence_unavailable: false,
+            },
+        };
+    }
     let user_id = match subject {
         AuthenticatedSubject::TelegramUser { user_id, .. }
         | AuthenticatedSubject::BotSelf { user_id } => user_id,
-        AuthenticatedSubject::TelegramAnonymousChat { .. } | AuthenticatedSubject::Missing => {
+        AuthenticatedSubject::TelegramAnonymousChat { .. }
+        | AuthenticatedSubject::Missing
+        | AuthenticatedSubject::McpAnonymous { .. } => {
             return PolicyDecision::Deny {
                 reason: DenyReason::AnonymousOrMissingActor,
                 evidence_unavailable: false,
@@ -351,6 +422,13 @@ pub fn decide(
                 _ => deny(DenyReason::NotChatAdmin, facts.live_admin),
             }
         }
+        // MCP actions are transport-scoped: only McpAnonymous subjects
+        // (handled by the early return above) may use them. A Telegram
+        // subject here is an adapter bug, denied fail-closed.
+        Action::McpReadTool | Action::McpPublicHttp => PolicyDecision::Deny {
+            reason: DenyReason::SubjectKindMismatch,
+            evidence_unavailable: false,
+        },
     }
 }
 
@@ -371,6 +449,8 @@ mod tests {
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask: AskFacts::default(),
         }
     }
@@ -384,6 +464,8 @@ mod tests {
             actor_privileged: privileged,
             actor_can_restrict: actor_restrict,
             bot_can_restrict: bot_restrict,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ..facts(LiveAdminStatus::NotFetched)
         }
     }
@@ -592,6 +674,8 @@ mod tests {
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask,
         }
     }
@@ -904,6 +988,8 @@ mod tests {
             Action::AskCommand,
             Action::ForgetMemory,
             Action::WriteNote,
+            Action::McpReadTool,
+            Action::McpPublicHttp,
         ];
         runner
             .run(
@@ -953,6 +1039,8 @@ mod tests {
                         actor_privileged: privileged,
                         actor_can_restrict: actor_restrict,
                         bot_can_restrict: bot_restrict,
+                        mcp_scope_matches: false,
+                        mcp_public_enabled: false,
                         ask: AskFacts {
                             enabled,
                             chat_allowed,
@@ -977,6 +1065,134 @@ mod tests {
                 },
             )
             .expect("fail-closed property");
+    }
+
+    #[test]
+    fn mcp_read_tool_allows_only_matching_scope_for_mcp_subjects() {
+        let subject = AuthenticatedSubject::McpAnonymous {
+            surface: McpSurface::InProcessAsk,
+        };
+        let allow_facts = PolicyFacts {
+            mcp_scope_matches: true,
+            ..PolicyFacts::default()
+        };
+        let deny_facts = PolicyFacts::default();
+        assert_eq!(
+            decide(
+                subject,
+                Action::McpReadTool,
+                &Resource::McpReadModel,
+                &Scope::DiscussionChat { chat_id: -100 },
+                &allow_facts,
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide(
+                subject,
+                Action::McpReadTool,
+                &Resource::McpReadModel,
+                &Scope::DiscussionChat { chat_id: -100 },
+                &deny_facts,
+            ),
+            PolicyDecision::Deny {
+                reason: DenyReason::McpScopeMismatch,
+                evidence_unavailable: false,
+            }
+        );
+        // MCP subjects can never take Telegram-only actions.
+        for action in [
+            Action::DecideSpamReview,
+            Action::AskCommand,
+            Action::ManualModerate {
+                requires_restrict_right: true,
+            },
+        ] {
+            assert!(
+                !decide(
+                    subject,
+                    action,
+                    &Resource::McpReadModel,
+                    &Scope::DiscussionChat { chat_id: -100 },
+                    &allow_facts,
+                )
+                .is_allow(),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn telegram_subjects_cannot_use_mcp_actions() {
+        let facts = PolicyFacts {
+            mcp_scope_matches: true,
+            mcp_public_enabled: true,
+            ..PolicyFacts::default()
+        };
+        for subject in [
+            user(ADMIN),
+            AuthenticatedSubject::BotSelf { user_id: ADMIN },
+        ] {
+            for action in [Action::McpReadTool, Action::McpPublicHttp] {
+                assert_eq!(
+                    decide(
+                        subject,
+                        action,
+                        &Resource::McpReadModel,
+                        &Scope::DiscussionChat { chat_id: -100 },
+                        &facts,
+                    ),
+                    PolicyDecision::Deny {
+                        reason: DenyReason::SubjectKindMismatch,
+                        evidence_unavailable: false,
+                    },
+                    "{action:?} for {subject:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_public_http_requires_enabled_and_matching_scope() {
+        let subject = AuthenticatedSubject::McpAnonymous {
+            surface: McpSurface::HttpPublic,
+        };
+        let decide_http = |public_enabled: bool, scope_matches: bool| {
+            decide(
+                subject,
+                Action::McpPublicHttp,
+                &Resource::McpReadModel,
+                &Scope::DiscussionChat { chat_id: -100 },
+                &PolicyFacts {
+                    mcp_public_enabled: public_enabled,
+                    mcp_scope_matches: scope_matches,
+                    ..PolicyFacts::default()
+                },
+            )
+        };
+        assert_eq!(decide_http(true, true), PolicyDecision::Allow);
+        assert_eq!(
+            decide_http(false, true),
+            PolicyDecision::Deny {
+                reason: DenyReason::McpPublicDisabled,
+                evidence_unavailable: false,
+            }
+        );
+        assert_eq!(
+            decide_http(true, false),
+            PolicyDecision::Deny {
+                reason: DenyReason::McpScopeMismatch,
+                evidence_unavailable: false,
+            }
+        );
+        // Public-disabled is reported before scope mismatch.
+        assert_eq!(
+            decide_http(false, false),
+            PolicyDecision::Deny {
+                reason: DenyReason::McpPublicDisabled,
+                evidence_unavailable: false,
+            }
+        );
     }
 
     #[test]

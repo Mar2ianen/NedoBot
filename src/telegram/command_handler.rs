@@ -476,6 +476,8 @@ async fn handle_notspam_command(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        mcp_scope_matches: false,
+        mcp_public_enabled: false,
         ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
@@ -580,6 +582,8 @@ async fn handle_note_command(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        mcp_scope_matches: false,
+        mcp_public_enabled: false,
         ask: crate::features::permissions::AskFacts {
             allow_chat_admins: state.config.ask_allow_chat_admins,
             ..crate::features::permissions::AskFacts::default()
@@ -821,6 +825,8 @@ async fn run_ask_command(
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask: AskFacts {
                 enabled: config.ask_enabled,
                 chat_allowed: managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask),
@@ -1132,6 +1138,8 @@ async fn handle_forget_command(
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask: AskFacts {
                 enabled: config.ask_enabled,
                 chat_allowed: managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask),

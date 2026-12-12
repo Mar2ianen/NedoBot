@@ -174,6 +174,26 @@ impl ChatTools {
     /// Call a canonical tool by its MCP name with a JSON arguments object.
     /// Returns the same structured value the RMCP adapter would wrap.
     pub async fn call(&self, name: &str, arguments: &Value) -> ToolResult<Value> {
+        // Scope gate (defense in depth): construction already enforced
+        // catalog==scope, but every in-process call re-decides fail-closed
+        // so a future constructor bypass cannot widen the surface.
+        let decision = crate::features::permissions::decide(
+            crate::features::permissions::AuthenticatedSubject::McpAnonymous {
+                surface: crate::features::permissions::McpSurface::InProcessAsk,
+            },
+            crate::features::permissions::Action::McpReadTool,
+            &crate::features::permissions::Resource::McpReadModel,
+            &crate::features::permissions::Scope::DiscussionChat {
+                chat_id: self.api.scope().discussion_chat_id,
+            },
+            &crate::features::permissions::PolicyFacts {
+                mcp_scope_matches: self.api.scope_matches_catalog(),
+                ..crate::features::permissions::PolicyFacts::default()
+            },
+        );
+        if !decision.is_allow() {
+            return Err(ToolError::Internal("mcp scope mismatch".to_owned()));
+        }
         match name {
             "db.list_tables" => {
                 let _input: catalog::ListTablesInput = deserialize(arguments)?;

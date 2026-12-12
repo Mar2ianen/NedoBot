@@ -115,6 +115,8 @@ async fn handle_spam_review_callback(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        mcp_scope_matches: false,
+        mcp_public_enabled: false,
         ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
@@ -268,6 +270,8 @@ async fn handle_report_callback(
         actor_privileged: false,
         actor_can_restrict: false,
         bot_can_restrict: false,
+        mcp_scope_matches: false,
+        mcp_public_enabled: false,
         ask: crate::features::permissions::AskFacts::default(),
     };
     use crate::features::permissions::LiveAdminStatus;
