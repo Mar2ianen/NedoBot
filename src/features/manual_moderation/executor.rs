@@ -74,8 +74,8 @@ impl ModerationStore for PgModerationStore {
 }
 
 /// Host-facing wrapper preserving the historical call shape (borrowed
-/// repo preparations, bot `SanctionKind`): converts to the crate's
-/// owned preparation and kind, then delegates to the shared executor.
+/// repo preparations): converts preparations to the crate's owned
+/// shape, then delegates to the shared executor.
 pub async fn execute_restriction_batch<T>(
     store: &PgModerationStore,
     telegram: &T,
@@ -99,17 +99,12 @@ where
             automatic: preparation.automatic,
         })
         .collect::<Vec<_>>();
-    let crate_kind = match kind {
-        SanctionKind::Ban => teloxide_moderation::SanctionKind::Ban,
-        SanctionKind::AutoMute => teloxide_moderation::SanctionKind::AutoMute,
-        SanctionKind::Mute | SanctionKind::Warn => teloxide_moderation::SanctionKind::Mute,
-    };
     teloxide_moderation::execute_restriction_batch(
         store,
         telegram,
         &converted,
         target_user_ids,
-        crate_kind,
+        kind,
     )
     .await
 }
