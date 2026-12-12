@@ -15,6 +15,7 @@ pub mod identity;
 pub mod manual_moderation;
 pub mod media;
 pub mod ping;
+pub mod preflight;
 pub mod render;
 pub mod rich_content;
 pub mod router;
