@@ -2,12 +2,12 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicI32, Ordering};
 use tg_ai_bot_teloxide::features::manual_moderation::{
-    ActionPreparation, BatchClaim, UndoClaim, WarningSelection, add_warning, add_warnings_batch,
+    ActionPreparation, BatchClaim, PgModerationStore, UndoClaim, WarningSelection, add_warning,
     claim_batch, claim_restriction_revokes_batch, claim_undo_action, create_batch,
-    create_batch_with_request, finish_batch, finish_undo, latest_batch, list_actions,
-    lock_automatic_restriction_restore, mark_action_failed, mark_action_succeeded, prepare_action,
-    prepare_actions_batch, recover_expired_batch_actions, revoke_warnings, start_prepared_action,
-    start_undo_operation,
+    create_batch_with_request, execute_warn_batch, finish_batch, finish_undo, latest_batch,
+    list_actions, lock_automatic_restriction_restore, mark_action_failed, mark_action_succeeded,
+    prepare_action, prepare_actions_batch, recover_expired_batch_actions, revoke_warnings,
+    start_prepared_action, start_undo_operation,
     types::{BatchRequestSnapshot, BatchTarget, CommandKind},
 };
 
@@ -624,9 +624,11 @@ async fn moderation_batch_db_preflight_is_atomic_and_duplicate_updates_resume_sa
         first_target_action_count, 0,
         "transaction rollback must leave no first-target intent"
     );
+    // Through the executor wrapper + Pg adapter (not the repo fn directly).
+    let warn_store = PgModerationStore::new(pool.clone());
     assert!(
-        add_warnings_batch(
-            &pool,
+        execute_warn_batch(
+            &warn_store,
             warning_batch.id,
             CHAT_ID,
             &[user_id, user_id + 1],

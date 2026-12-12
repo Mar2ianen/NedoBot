@@ -994,14 +994,13 @@ async fn apply_batch_warnings(
         actor_id,
         ..
     } = context;
-    let warning_results = manual_moderation::add_warnings_batch(
-        pool,
+    let warn_store = manual_moderation::PgModerationStore::new(pool.clone());
+    let target_ids: Vec<i64> = targets.iter().map(|target| target.user_id).collect();
+    let warning_results = manual_moderation::execute_warn_batch(
+        &warn_store,
         batch_id,
         chat_id.0,
-        &targets
-            .iter()
-            .map(|target| target.user_id)
-            .collect::<Vec<_>>(),
+        &target_ids,
         actor_id,
         ttl,
         reason,
