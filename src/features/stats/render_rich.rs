@@ -1,4 +1,4 @@
-use crate::features::stats::document::Section;
+use crate::features::stats::document::{Kv, Section};
 use crate::features::stats::render_html::{
     human_comment_preview, message_preview, message_url, user_or_message_link,
 };
@@ -452,32 +452,35 @@ pub fn user_stats(
             ),
         };
     };
-    let mut profile_rows = vec![vec![
-        strings.name_row.into(),
-        user_link(&data.username, data.user.user_id, &data.user.display_name),
-    ]];
-    profile_rows.push(vec![
-        strings.moderation_row.into(),
-        moderation_summary(&data.moderation, time, strings),
-    ]);
-    profile_rows.push(vec![
-        strings.membership_row.into(),
-        escape_html(super::document::membership_summary(
+    let mut profile_rows = vec![Kv {
+        label: strings.name_row,
+        value: user_link(&data.username, data.user.user_id, &data.user.display_name),
+    }];
+    profile_rows.push(Kv {
+        label: strings.moderation_row,
+        value: moderation_summary(&data.moderation, time, strings),
+    });
+    profile_rows.push(Kv {
+        label: strings.membership_row,
+        value: escape_html(super::document::membership_summary(
             data.membership_context,
             strings,
         )),
-    ]);
-    profile_rows.push(vec![
-        strings.status_updated.into(),
-        escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp)),
-    ]);
+    });
+    profile_rows.push(Kv {
+        label: strings.status_updated,
+        value: escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp)),
+    });
     if let Some(tag) = data
         .written_tag
         .as_deref()
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
     {
-        profile_rows.push(vec![strings.tag_row.into(), escape_html(tag)]);
+        profile_rows.push(Kv {
+            label: strings.tag_row,
+            value: escape_html(tag),
+        });
     }
     let top_words = if data.top_words.is_empty() {
         strings.no_timestamp.into()
@@ -500,71 +503,97 @@ pub fn user_stats(
             )
         })
         .unwrap_or_default();
-    format!(
-        "<h1>{}</h1><details open><summary>{}</summary>{}</details>{}<details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details>",
-        escape_html(&data.user.display_name),
-        strings.details_main,
-        table_no_header(&profile_rows),
-        bio,
-        strings.details_activity,
-        table_no_header(&[
-            vec![strings.messages.into(), bold_num(data.activity.messages)],
-            vec![strings.row_reply.into(), bold_num(data.activity.replies)],
-            vec![
-                strings.comments_pair.into(),
-                format!(
+    // Item 6: Rich user_stats строится через общий document::Section,
+    // как chat_stats (раньше — голые vec-таблицы мимо модели).
+    let activity_section = Section {
+        title: None,
+        rows: vec![
+            Kv {
+                label: strings.messages,
+                value: bold_num(data.activity.messages),
+            },
+            Kv {
+                label: strings.row_reply,
+                value: bold_num(data.activity.replies),
+            },
+            Kv {
+                label: strings.comments_pair,
+                value: format!(
                     "{} / {}",
                     bold_num(data.activity_extras.post_comments),
                     bold_num(data.activity_extras.replies_to_bot)
-                )
-            ],
-            vec![strings.links.into(), bold_num(data.activity.links)],
-            vec![
-                strings.media_voice_pair.into(),
-                format!(
+                ),
+            },
+            Kv {
+                label: strings.links,
+                value: bold_num(data.activity.links),
+            },
+            Kv {
+                label: strings.media_voice_pair,
+                value: format!(
                     "{} / {}",
                     bold_num(data.activity.media),
                     bold_num(data.activity.voices)
-                )
-            ],
-            vec![
-                strings.active_days.into(),
-                bold_num(data.activity_extras.active_days)
-            ],
-            vec![
-                strings.reactions_row.into(),
-                format!(
+                ),
+            },
+            Kv {
+                label: strings.active_days,
+                value: bold_num(data.activity_extras.active_days),
+            },
+            Kv {
+                label: strings.reactions_row,
+                value: format!(
                     "{} {} / {} {}",
                     strings.reactions_pair,
                     bold_num(data.activity_extras.reactions_given),
                     strings.received_verb,
                     bold_num(data.activity.reactions_received)
-                )
-            ],
-        ]),
-        table_no_header(&[
-            vec![
-                strings.first_message.into(),
-                linked_message(
+                ),
+            },
+        ],
+    };
+    let extra_section = Section {
+        title: None,
+        rows: vec![
+            Kv {
+                label: strings.first_message,
+                value: linked_message(
                     discussion_chat_id,
                     &data.first_seen_at,
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
-                )
-            ],
-            vec![
-                strings.last_message.into(),
-                linked_message(
+                ),
+            },
+            Kv {
+                label: strings.last_message,
+                value: linked_message(
                     discussion_chat_id,
                     &data.last_seen_at,
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
-                )
-            ],
-            vec![strings.frequent_words.into(), top_words],
-        ]),
+                ),
+            },
+            Kv {
+                label: strings.frequent_words,
+                value: top_words,
+            },
+        ],
+    };
+    let profile_section = Section {
+        title: None,
+        rows: profile_rows,
+    };
+    format!(
+        "<h1>{}</h1><details open><summary>{}</summary>{}</details>{}<details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details>",
+        escape_html(&data.user.display_name),
+        strings.details_main,
+        table_no_header(&profile_section.emit_rich_rows()),
+        bio,
+        strings.details_activity,
+        table_no_header(&activity_section.emit_rich_rows()),
+        table_no_header(&extra_section.emit_rich_rows()),
         strings.details_extra,
     )
 }
