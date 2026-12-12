@@ -61,15 +61,31 @@ pub enum Action {
     DecideReport,
     /// Recording a not-spam label via `/notspam`.
     RecordNotSpam,
+    /// Manual moderation command requiring live actor/bot rights facts.
+    /// `requires_restrict_right` mirrors the pre-existing per-kind gate
+    /// (mute/ban/warn/unmute/unban/undo vs unwarn); per-kind granularity
+    /// is a later migration step.
+    ManualModerate { requires_restrict_right: bool },
 }
 
 /// The object the action applies to. Identifiers only; loading the object
 /// stays with the owning service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resource {
-    SpamReviewRequest { id: i64 },
-    Report { id: i64 },
-    NotSpamTarget { chat_id: i64, user_id: i64 },
+    SpamReviewRequest {
+        id: i64,
+    },
+    Report {
+        id: i64,
+    },
+    NotSpamTarget {
+        chat_id: i64,
+        user_id: i64,
+    },
+    /// A manual-moderation command invocation in a chat (batch scope is
+    /// carried by `Scope`); target-level resources are checked by the
+    /// moderation service after authorization.
+    ManualModerationBatch,
 }
 
 /// Where the decision applies. The distinction between the chat holding a
@@ -88,13 +104,14 @@ pub enum Scope {
 
 /// Result of a live Telegram membership lookup, as fetched by the adapter.
 /// `NotFetched` is the fail-closed default before any lookup happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveAdminStatus {
     Admin,
     NotAdmin,
     /// Lookup was attempted but evidence is unavailable (API error).
     Unavailable,
     /// Lookup has not been performed (yet).
+    #[default]
     NotFetched,
 }
 
@@ -111,6 +128,11 @@ pub struct PolicyFacts<'a> {
     /// historical rule never accepted reviewers (report decisions).
     pub reviewer_ids: &'a [i64],
     pub live_admin: LiveAdminStatus,
+    /// Live actor membership facts for manual moderation (fetched lazily
+    /// by the adapter; defaults are the fail-closed values).
+    pub actor_privileged: bool,
+    pub actor_can_restrict: bool,
+    pub bot_can_restrict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +145,12 @@ pub enum DenyReason {
     AnonymousOrMissingActor,
     /// Non-positive user id is not a real Telegram principal.
     InvalidActorId,
+    /// Actor is not a privileged (creator/admin) member of the chat.
+    NotPrivileged,
+    /// Action requires restrict rights the actor does not hold.
+    MissingActorRestrictRight,
+    /// Action requires restrict rights the bot itself does not hold.
+    MissingBotRestrictRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +238,32 @@ pub fn decide(
                 _ => deny(DenyReason::NotChatAdmin, facts.live_admin),
             }
         }
+        Action::ManualModerate {
+            requires_restrict_right,
+        } => {
+            // Owner/reviewer status deliberately does not bypass live
+            // rights for manual moderation (pre-existing rule).
+            if !facts.actor_privileged {
+                PolicyDecision::Deny {
+                    reason: DenyReason::NotPrivileged,
+                    evidence_unavailable: false,
+                }
+            } else if requires_restrict_right && !facts.actor_can_restrict {
+                PolicyDecision::Deny {
+                    reason: DenyReason::MissingActorRestrictRight,
+                    evidence_unavailable: false,
+                }
+            } else if requires_restrict_right && !facts.bot_can_restrict {
+                // Adapters treat this reason as "bot rights not fetched
+                // yet" in their first phase and fetch before re-deciding.
+                PolicyDecision::Deny {
+                    reason: DenyReason::MissingBotRestrictRight,
+                    evidence_unavailable: false,
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
     }
 }
 
@@ -227,6 +281,22 @@ mod tests {
             owner_id: Some(OWNER),
             reviewer_ids: &[REVIEWER],
             live_admin: live,
+            actor_privileged: false,
+            actor_can_restrict: false,
+            bot_can_restrict: false,
+        }
+    }
+
+    fn manual_facts(
+        privileged: bool,
+        actor_restrict: bool,
+        bot_restrict: bool,
+    ) -> PolicyFacts<'static> {
+        PolicyFacts {
+            actor_privileged: privileged,
+            actor_can_restrict: actor_restrict,
+            bot_can_restrict: bot_restrict,
+            ..facts(LiveAdminStatus::NotFetched)
         }
     }
 
@@ -356,6 +426,73 @@ mod tests {
                 LiveAdminStatus::Admin
             ),
             PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn manual_moderation_matrix_matches_legacy_actor_gate() {
+        // The pre-migration authorize_actor matrix, re-pinned on decide():
+        // privileged && (!requires_restrict || (actor_restrict && bot_restrict)).
+        let decide_manual =
+            |privileged: bool, actor_restrict: bool, bot_restrict: bool, requires: bool| {
+                decide(
+                    user(ADMIN),
+                    Action::ManualModerate {
+                        requires_restrict_right: requires,
+                    },
+                    &Resource::ManualModerationBatch,
+                    &Scope::Chat { chat_id: -100 },
+                    &manual_facts(privileged, actor_restrict, bot_restrict),
+                )
+            };
+        assert!(!decide_manual(false, true, true, true).is_allow());
+        assert!(!decide_manual(true, false, true, true).is_allow());
+        assert!(!decide_manual(true, true, false, true).is_allow());
+        assert!(decide_manual(true, true, true, true).is_allow());
+        assert!(decide_manual(true, false, false, false).is_allow());
+        // Exhaustive 16-combination matrix (the algebraic pin above names
+        // the five historical cases; this loop proves the rest).
+        for privileged in [false, true] {
+            for actor_restrict in [false, true] {
+                for bot_restrict in [false, true] {
+                    for requires in [false, true] {
+                        let expected =
+                            privileged && (!requires || (actor_restrict && bot_restrict));
+                        assert_eq!(
+                            decide_manual(privileged, actor_restrict, bot_restrict, requires)
+                                .is_allow(),
+                            expected,
+                            "privileged={privileged} actor_restrict={actor_restrict} bot_restrict={bot_restrict} requires={requires}"
+                        );
+                    }
+                }
+            }
+        }
+        // Owner status does not bypass live rights for manual actions.
+        let owner_decision = decide(
+            user(OWNER),
+            Action::ManualModerate {
+                requires_restrict_right: true,
+            },
+            &Resource::ManualModerationBatch,
+            &Scope::Chat { chat_id: -100 },
+            &manual_facts(false, false, false),
+        );
+        assert!(!owner_decision.is_allow());
+        // Distinct deny reasons for adapter-phase signalling.
+        assert_eq!(
+            decide_manual(false, true, true, true),
+            PolicyDecision::Deny {
+                reason: DenyReason::NotPrivileged,
+                evidence_unavailable: false,
+            }
+        );
+        assert_eq!(
+            decide_manual(true, true, false, true),
+            PolicyDecision::Deny {
+                reason: DenyReason::MissingBotRestrictRight,
+                evidence_unavailable: false,
+            }
         );
     }
 

@@ -505,44 +505,60 @@ pub(super) async fn authorize_actor(
     actor_id: UserId,
     requires_restrict_right: bool,
 ) -> Option<AuthorizedActor> {
+    use crate::features::permissions::{
+        Action, AuthenticatedSubject, DenyReason, PolicyDecision, PolicyFacts, Resource, Scope,
+        decide,
+    };
+
     let Ok(actor_member) = bot.get_chat_member(chat_id, actor_id).await else {
         return None;
     };
-    let actor_privileged = actor_member.kind.is_privileged();
-    let actor_can_restrict = actor_member.kind.can_restrict_members();
-    // The bot's rights are checked separately below; don't treat an
-    // observation we haven't made yet as an explicit denial.
-    if !actor_privileged || (requires_restrict_right && !actor_can_restrict) {
-        return None;
-    }
-    if !requires_restrict_right {
+    let subject = AuthenticatedSubject::TelegramUser {
+        user_id: actor_id.0 as i64,
+        is_bot: false,
+    };
+    let action = Action::ManualModerate {
+        requires_restrict_right,
+    };
+    let resource = Resource::ManualModerationBatch;
+    let scope = Scope::Chat { chat_id: chat_id.0 };
+    let facts = |bot_can_restrict: bool| PolicyFacts {
+        owner_id: None,
+        reviewer_ids: &[],
+        live_admin: crate::features::permissions::LiveAdminStatus::NotFetched,
+        actor_privileged: actor_member.kind.is_privileged(),
+        actor_can_restrict: actor_member.kind.can_restrict_members(),
+        bot_can_restrict,
+    };
+    // Phase 1: actor facts only. The bot's rights are fetched lazily,
+    // exactly when the first decision says they are the missing piece —
+    // preserving the historical Bot API call pattern (1 call for
+    // non-restrict actions and actor-side denials, +2 otherwise).
+    let first = decide(subject, action, &resource, &scope, &facts(false));
+    if first.is_allow() {
         return Some(AuthorizedActor { user_id: actor_id });
     }
-
+    if !matches!(
+        first,
+        PolicyDecision::Deny {
+            reason: DenyReason::MissingBotRestrictRight,
+            ..
+        }
+    ) {
+        return None;
+    }
     let Ok(bot_user) = bot.get_me().await else {
         return None;
     };
-    bot.get_chat_member(chat_id, bot_user.id)
+    let bot_can_restrict = bot
+        .get_chat_member(chat_id, bot_user.id)
         .await
-        .ok()
-        .filter(|member| {
-            actor_rights_allow_action(
-                actor_privileged,
-                actor_can_restrict,
-                member.kind.can_restrict_members(),
-                requires_restrict_right,
-            )
-        })
-        .map(|_| AuthorizedActor { user_id: actor_id })
-}
-
-fn actor_rights_allow_action(
-    actor_is_privileged: bool,
-    actor_can_restrict: bool,
-    bot_can_restrict: bool,
-    requires_restrict_right: bool,
-) -> bool {
-    actor_is_privileged && (!requires_restrict_right || (actor_can_restrict && bot_can_restrict))
+        .map(|member| member.kind.can_restrict_members())
+        .unwrap_or(false);
+    match decide(subject, action, &resource, &scope, &facts(bot_can_restrict)) {
+        decision if decision.is_allow() => Some(AuthorizedActor { user_id: actor_id }),
+        _ => None,
+    }
 }
 
 async fn resolve_target_ids(
@@ -2458,15 +2474,6 @@ mod tests {
             WARNING_MUTE_DURATION,
             std::time::Duration::from_secs(5 * 24 * 60 * 60)
         );
-    }
-
-    #[test]
-    fn unauthorized_actors_never_pass_the_manual_effect_gate() {
-        assert!(!actor_rights_allow_action(false, true, true, true));
-        assert!(!actor_rights_allow_action(true, false, true, true));
-        assert!(!actor_rights_allow_action(true, true, false, true));
-        assert!(actor_rights_allow_action(true, true, true, true));
-        assert!(actor_rights_allow_action(true, false, false, false));
     }
 
     #[test]
