@@ -419,6 +419,17 @@ fn spam_summary(card: &ReportCard, time: &TimeContext) -> String {
     }
 }
 
+fn human_json_leaf(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(_) => value.to_string(),
+        Value::Bool(true) => "да".to_owned(),
+        Value::Bool(false) => "нет".to_owned(),
+        Value::Null => "—".to_owned(),
+        Value::Array(_) | Value::Object(_) => "…".to_owned(),
+    }
+}
+
 fn compact_json(value: Option<&Value>, max_chars: usize) -> Option<String> {
     let value = value?;
     if value.is_null()
@@ -435,10 +446,24 @@ fn compact_json(value: Option<&Value>, max_chars: usize) -> Option<String> {
             .map(str::to_owned)
             .collect::<Vec<_>>()
             .join(", "),
-        Value::Object(_) => serde_json::to_string(value).ok()?,
-        _ => value.to_string(),
+        // D11: object maps (e.g. spam type -> count) render as human
+        // "key: value" pairs, never as raw JSON.
+        Value::Object(items) => {
+            let mut rendered = items
+                .iter()
+                .take(6)
+                .map(|(key, value)| format!("{key}: {}", human_json_leaf(value)))
+                .collect::<Vec<_>>();
+            if items.len() > 6 {
+                rendered.push(format!("… (+{})", items.len() - 6));
+            }
+            rendered.join(", ")
+        }
+        Value::String(text) => text.clone(),
+        Value::Number(_) | Value::Bool(_) => value.to_string(),
+        _ => return None,
     };
-    (!rendered.is_empty()).then(|| truncate(&rendered, max_chars))
+    (!rendered.trim().is_empty()).then(|| truncate(&rendered, max_chars))
 }
 
 fn compact_humanized_array(
@@ -977,5 +1002,42 @@ mod tests {
         assert!(summary.contains("ответов: 0"), "{summary}");
         assert!(summary.contains("ссылок: нет данных"), "{summary}");
         assert!(summary.contains("медиа: 4"), "{summary}");
+    }
+    #[test]
+    fn compact_json_humanizes_objects_and_scalars() {
+        let object = json!({"crypto": 3});
+        assert_eq!(
+            compact_json(Some(&object), 180).as_deref(),
+            Some("crypto: 3")
+        );
+        let labels = json!({"adult": true, "proxy": false, "note": null});
+        let rendered = compact_json(Some(&labels), 180).expect("labels render");
+        assert!(rendered.contains("adult: да"), "{rendered}");
+        assert!(rendered.contains("proxy: нет"), "{rendered}");
+        assert!(rendered.contains("note: —"), "{rendered}");
+        assert!(
+            !rendered.contains('{') && !rendered.contains('}'),
+            "{rendered}"
+        );
+        assert_eq!(
+            compact_json(Some(&json!("plain")), 180).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(compact_json(Some(&json!(42)), 180).as_deref(), Some("42"));
+        let nested = json!({"a": {"b": 1}, "c": [1, 2]});
+        let rendered = compact_json(Some(&nested), 180).expect("nested renders");
+        assert!(
+            rendered.contains("a: …") && rendered.contains("c: …"),
+            "{rendered}"
+        );
+        let many: serde_json::Map<String, Value> = (0..8)
+            .map(|index| (format!("k{index}"), json!(index)))
+            .collect();
+        let rendered = compact_json(Some(&Value::Object(many)), 180).expect("many renders");
+        assert!(rendered.contains("… (+2)"), "{rendered}");
+        assert_eq!(compact_json(Some(&json!("   ")), 180), None);
+        assert_eq!(compact_json(Some(&json!(null)), 180), None);
+        assert_eq!(compact_json(Some(&json!({})), 180), None);
+        assert_eq!(compact_json(None, 180), None);
     }
 }
