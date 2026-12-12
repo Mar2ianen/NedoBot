@@ -183,9 +183,7 @@ async fn register_workers(
     #[cfg(feature = "voice")]
     features::voice::pipeline::spawn_transcription_worker(workers, bot.clone(), state.clone());
     #[cfg(feature = "public-mcp")]
-    if state.config.community.public_mcp.enabled {
-        spawn_embedded_mcp_http(workers, &state).await?;
-    }
+    spawn_embedded_mcp_http(workers, &state).await?;
     Ok((state, profile_refresh_queue))
 }
 
@@ -342,6 +340,27 @@ async fn spawn_embedded_mcp_http(
     workers: &mut crate::features::jobs::worker::WorkerSupervisor,
     state: &AppState,
 ) -> anyhow::Result<()> {
+    // Enablement is a policy decision: public HTTP stays off unless the
+    // validated config enables it (scope itself is revalidated against
+    // the catalog inside the MCP bootstrap before bind).
+    let decision = crate::features::permissions::decide(
+        crate::features::permissions::AuthenticatedSubject::McpAnonymous {
+            surface: crate::features::permissions::McpSurface::HttpPublic,
+        },
+        crate::features::permissions::Action::McpPublicHttp,
+        &crate::features::permissions::Resource::McpReadModel,
+        &crate::features::permissions::Scope::DiscussionChat {
+            chat_id: state.config.discussion_chat_id,
+        },
+        &crate::features::permissions::PolicyFacts {
+            mcp_public_enabled: state.config.community.public_mcp.enabled,
+            mcp_scope_matches: true,
+            ..crate::features::permissions::PolicyFacts::default()
+        },
+    );
+    if !decision.is_allow() {
+        return Ok(());
+    }
     let database_url = std::env::var(crate::mcp::bootstrap::DATABASE_URL_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())

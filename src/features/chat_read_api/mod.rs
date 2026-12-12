@@ -72,6 +72,14 @@ impl ChatReadApi {
         self.catalog.validate_views(&self.pool).await
     }
 
+    /// Whether the reviewed catalog scope still equals this API's
+    /// runtime scope. Construction already enforces it; the call-time
+    /// recheck in the permission policy is defense in depth against
+    /// future constructors that bypass `new_with_semantic_search`.
+    pub fn scope_matches_catalog(&self) -> bool {
+        self.catalog.scope() == self.scope
+    }
+
     pub fn scope(&self) -> ChatReadScope {
         self.scope.clone()
     }

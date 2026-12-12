@@ -99,6 +99,8 @@ pub async fn handle_message(
             actor_privileged: false,
             actor_can_restrict: false,
             bot_can_restrict: false,
+            mcp_scope_matches: false,
+            mcp_public_enabled: false,
             ask: AskFacts {
                 enabled: state.config.ask_enabled,
                 chat_allowed: false,
@@ -172,6 +174,8 @@ pub async fn handle_message(
                 actor_privileged: false,
                 actor_can_restrict: false,
                 bot_can_restrict: false,
+                mcp_scope_matches: false,
+                mcp_public_enabled: false,
                 ask: AskFacts {
                     enabled: state.config.ask_enabled,
                     chat_allowed: managed_chat_allows(&state.config, msg.chat.id.0, |chat| {

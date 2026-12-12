@@ -1084,6 +1084,26 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn chat_tools_call_allows_matching_scope_and_rejects_unknown_tools() {
+        let server = server_with_catalog();
+        let value = server
+            .tools()
+            .call("db.list_tables", &serde_json::json!({}))
+            .await
+            .expect("matching scope must allow canonical call");
+        assert_eq!(value["tables"][0]["name"], "telegram_messages");
+        let unknown = server
+            .tools()
+            .call("db.nope", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unknown,
+            crate::mcp::tools::ToolError::InvalidParams("unknown tool: db.nope".to_string())
+        );
+    }
+
     #[test]
     fn public_rmcp_tool_set_is_exact() {
         let mut actual = ChatMcpServer::tool_router()
