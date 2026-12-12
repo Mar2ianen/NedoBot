@@ -437,6 +437,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -460,7 +461,7 @@ pub fn user_stats(
     ]];
     profile_rows.push(vec![
         strings.moderation_row.into(),
-        moderation_summary(&data.moderation, strings),
+        moderation_summary(&data.moderation, time, strings),
     ]);
     profile_rows.push(vec![
         strings.membership_row.into(),
@@ -573,10 +574,11 @@ pub fn user_stats(
 
 fn moderation_summary(
     summary: &crate::features::stats::types::UserModerationSummary,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
+        escape_html(strings.unknown_measure)
     } else if let Some(action) = summary.active_restriction.as_deref() {
         let label = if action == "ban" {
             strings.ban_label
@@ -585,20 +587,25 @@ fn moderation_summary(
         };
         match summary.restriction_expires_at {
             Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
+                "{} {} {}",
+                escape_html(label),
+                escape_html(strings.until_utc),
+                DateTimeToken::instant_in_unix(
+                    time,
+                    expires_at.timestamp(),
+                    DateTimeFormat::DateTime,
+                )
+                .expect("restriction expiry must fit into a Telegram timestamp")
+                .to_html()
             ),
-            None => format!("{label} {}", strings.forever),
+            None => format!("{} {}", escape_html(label), escape_html(strings.forever)),
         }
     } else {
-        strings.no_active_restrictions.to_string()
+        escape_html(strings.no_active_restrictions)
     };
     format!(
         "{}; {}: {}/3",
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
+        restriction, strings.warnings, summary.active_warnings
     )
 }
 
@@ -768,7 +775,13 @@ mod tests {
             top_words: Vec::new(),
         };
 
-        let report = user_stats(Some(&data), None, -1001932061163, &StatsStrings::russian());
+        let report = user_stats(
+            Some(&data),
+            None,
+            -1001932061163,
+            &test_time(),
+            &StatsStrings::russian(),
+        );
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
@@ -777,9 +790,14 @@ mod tests {
         data.bio = Some("<bio&>".into());
         data.top_words = vec![("<word&>".into(), 17)];
         let strings = StatsStrings::russian();
-        let rich = user_stats(Some(&data), None, -1001, &strings);
-        let html =
-            crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings);
+        let rich = user_stats(Some(&data), None, -1001, &test_time(), &strings);
+        let html = crate::features::stats::render_html::user_stats(
+            Some(&data),
+            None,
+            -1001,
+            &test_time(),
+            &strings,
+        );
         for expected in [
             "2026-11-24 12:34",
             "&lt;tag&amp;&gt;",
@@ -802,11 +820,18 @@ mod tests {
             ),
         ] {
             data.membership_context = context;
-            let rich = user_stats(Some(&data), None, -1001, &StatsStrings::russian());
+            let rich = user_stats(
+                Some(&data),
+                None,
+                -1001,
+                &test_time(),
+                &StatsStrings::russian(),
+            );
             let html = crate::features::stats::render_html::user_stats(
                 Some(&data),
                 None,
                 -1001,
+                &test_time(),
                 &StatsStrings::russian(),
             );
             assert!(rich.contains(expected) && html.contains(expected));
@@ -826,6 +851,11 @@ mod tests {
             actual, fixture,
             "{name} drifted from golden; regenerate consciously via GOLDEN_DUMP=1 cargo test -- golden (then review the fixture diff)"
         );
+    }
+
+    fn test_time() -> teloxide::utils::time::TimeContext {
+        teloxide::utils::time::TimeContext::from_name("Europe/Moscow")
+            .expect("test time zone must be valid")
     }
 
     fn golden_user_stats() -> UserStatsReportData {
@@ -882,12 +912,18 @@ mod tests {
         let strings = StatsStrings::russian();
         golden_check(
             "userstats.rich.golden.txt",
-            &user_stats(Some(&data), None, -1001, &strings),
+            &user_stats(Some(&data), None, -1001, &test_time(), &strings),
             include_str!("fixtures/userstats.rich.golden.txt"),
         );
         golden_check(
             "userstats.html.golden.txt",
-            &crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings),
+            &crate::features::stats::render_html::user_stats(
+                Some(&data),
+                None,
+                -1001,
+                &test_time(),
+                &strings,
+            ),
             include_str!("fixtures/userstats.html.golden.txt"),
         );
 
@@ -895,9 +931,14 @@ mod tests {
         // prefers the t.me username link, HTML always uses tg://user?id=.
         let mut named = golden_user_stats();
         named.username = Some("artem".to_string());
-        let rich_named = user_stats(Some(&named), None, -1001, &strings);
-        let html_named =
-            crate::features::stats::render_html::user_stats(Some(&named), None, -1001, &strings);
+        let rich_named = user_stats(Some(&named), None, -1001, &test_time(), &strings);
+        let html_named = crate::features::stats::render_html::user_stats(
+            Some(&named),
+            None,
+            -1001,
+            &test_time(),
+            &strings,
+        );
         assert!(rich_named.contains("https://t.me/artem"), "{rich_named}");
         assert!(html_named.contains("tg://user?id=7"), "{html_named}");
         assert!(!html_named.contains("https://t.me/artem"), "{html_named}");
@@ -908,8 +949,14 @@ mod tests {
         unknown.moderation.unknown_restriction = true;
         unknown.moderation.active_restriction = None;
         for rendered in [
-            user_stats(Some(&unknown), None, -1001, &strings),
-            crate::features::stats::render_html::user_stats(Some(&unknown), None, -1001, &strings),
+            user_stats(Some(&unknown), None, -1001, &test_time(), &strings),
+            crate::features::stats::render_html::user_stats(
+                Some(&unknown),
+                None,
+                -1001,
+                &test_time(),
+                &strings,
+            ),
         ] {
             assert!(rendered.contains(strings.unknown_measure), "{rendered}");
         }

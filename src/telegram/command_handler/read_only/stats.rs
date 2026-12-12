@@ -173,6 +173,7 @@ pub(super) async fn dispatch(
                 fallback_user_id,
                 render,
                 &strings,
+                &context.state.render_time,
                 context.audience.0,
             )
             .await?;
@@ -194,6 +195,7 @@ pub(super) async fn dispatch(
                 fallback_user_id,
                 render,
                 &strings,
+                &context.state.render_time,
                 context.audience.0,
             )
             .await?;

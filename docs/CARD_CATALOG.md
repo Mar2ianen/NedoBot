@@ -34,7 +34,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 | Поверхность | Entry render | Форматы | Фикстуры | Расхождения с CARD_STYLE (backlog) |
 |---|---|---|---|---|
 | `/stats_day|week|month`, `/status` | `render_rich::chat_stats`, `render_html::chat_stats` | Rich HTML-строка, HTML | **golden** (`fixtures/stats_day.{rich,html}.golden.txt`) | **D1** *(fixed)*: метрики вынесены в `ChatStatsReportData::derived_metrics()` (модель), renderer только форматируют. **D2**: Rich добавляет footer (запрещён §2). **D3**: HTML bot-comments без ссылки при Rich-ссылке. |
-| `/userstats`, `/userstatus`, `/me` | `render_rich::user_stats`, `render_html::user_stats` | Rich, HTML | **golden** (`fixtures/userstats.{rich,html}.golden.txt`) | **D4**: HTML-дубль заголовка («Статистика пользователя» + имя) против §2. **D5**: Person-представления расходятся (Rich t.me-username, HTML всегда tg://user?id). **D6**: ручные форматы дат (`"%d.%m.%Y %H:%M UTC"`) вместо fork time API (§5). **D7**: `avatar_url` обогащается, но не используется (мёртвая ветка). |
+| `/userstats`, `/userstatus`, `/me` | `render_rich::user_stats`, `render_html::user_stats` | Rich, HTML | **golden** (`fixtures/userstats.{rich,html}.golden.txt`) | **D4**: HTML-дубль заголовка («Статистика пользователя» + имя) против §2. **D5**: Person-представления расходятся (Rich t.me-username, HTML всегда tg://user?id). **D7**: `avatar_url` обогащается, но не используется (мёртвая ветка). |
 | `/topmsg`, `/bottommsg` | `ranked_users` (Rich), HTML-список | Rich, HTML | contains | **D8**: захардкоженное русское «Нет данных.» в HTML мимо `StatsStrings` (ломает EN). Rich footer как D2. |
 | `/topword` | `top_word` в обоих | Rich-таблица без шапки, HTML-список | contains | Соответствует образцу; плотность HTML/Rich различается бейджами статуса (не блокер). |
 | `/topreact` | `top_reacted` + HTML-пагинация | Rich, HTML multi-page | contains (пагинация HTML) | Rich не пагинируется при лимите 20 — риск предела 32 768 на длинных превью. |
@@ -78,11 +78,11 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 1. ~~**D1**: вынести метрики stats из renderer в DTO~~ — сделано (`derived_metrics()` в модели).
 2. **D10/D17/D18**: неизвестно ≠ 0 в репорте; убрать raw status/debug из `/memory` и `/qr`.
 3. **D15/D16**: кликабельное имя цели и человеческие подписи в ручной модерации (один helper вместо трёх).
-4. **D6/D11**: даты через fork time API вместо ручных форматов.
+4. **D6/D11**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); остались ручные форматы в plain-text log-строках ручной модерации (`manual_moderation.rs`, `manual_sender_chat.rs`) — отдельный срез с экранированием.
 5. Golden-фикстуры: userstats (Rich+HTML, вариант unknown_restriction), stats_day (фиксированный `TimeContext`), report escaping-вариант (`<>&"` в причине/цитате/bio), topword.
 6. Один `Section`-путь для Rich user_stats/top_* (сейчас голые таблицы мимо `document.rs`).
 
 Golden-механика: фикстуры лежат рядом с renderer
 (`src/features/<feature>/fixtures/*.golden.txt`), тест сравнивает
 `include_str!` с выводом билдера на синтетическом DTO с фиксированным
-временем. Регенерация — только осознанно, с diff в PR.
+временем. Регенерация — только осознанно, с diff в PR (stats: `GOLDEN_DUMP=1 cargo test -- golden` перезаписывает фикстуры; reports — вручную).
