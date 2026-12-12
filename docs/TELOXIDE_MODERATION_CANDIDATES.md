@@ -236,10 +236,10 @@ Decision/captcha стейтмашины, тексты/рендер, spam-мет�
   Acceptance: auto-ban при падении между эффектом и записью даёт
   `unknown`, а не молчаливый успех; captcha не трогает чужие меры;
   spam-метка — только после `Applied`.
-- **Фаза 3 — sender-chat в общий ledger.** `TargetRef::SenderChat` в той
-  же operation-модели; ручной reconcile — явный исход. Acceptance:
+- **Фаза 3 — sender-chat в общий ledger.** ✅ сделано: `target_kind='sender_chat'`
+  в той же operation-модели; ручной reconcile — явный исход. Acceptance:
   `/channelops` поверх общего store; двойной резерв в два журнала
-  невозможен by construction.
+  невозможен by construction (один журнал + общий command-lock).
 - **Фаза 4 — вынос крейта.** Типы+трейты+executor-переходы →
   `teloxide-moderation` без фич-гейтов, без sqlx/teloxide зависимостей.
   Acceptance: `cargo tree -p teloxide-moderation` чист от teloxide/sqlx;
@@ -309,10 +309,13 @@ executor prepare/start/finish с lock внутри prepare. До тех пор
 tx-held lock остаётся осознанным исключением, задокументированным
 здесь, а не недоделкой.
 
-## Фаза 3: sender-chat в общий ledger — план миграции, отсрочка до мерджа стека (2026-12-12)
+## Фаза 3: sender-chat в общий ledger — реализовано (2026-12-12)
 
-Зафиксировано осознанное решение: полная унификация журналов не делается
-поверх несмерженного стека #204–#244. Основания:
+Решение об отсрочке пересмотрено: унификация выполнена additive-миграцией
+`20261212120000_sender_chat_unified_ledger` и переписыванием store поверх
+общего ledger (reserve/finish/reconcile/pending, supersede prior ban при
+повторном ban/unban, kind-фильтры в user-семантических запросах).
+Исходные основания отсрочки:
 
 - Миграция схемы поверх 40 открытых PR создаст конфликтную точку для
   всего стека при мерже; production-миграции в любом случае применяются

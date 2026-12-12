@@ -77,10 +77,23 @@ pub async fn handle(
     let actor_id = actor.user_id.0 as i64;
     match super::manual_sender_chat::target(msg, &parsed) {
         Ok(Some((action, sender))) => {
-            if !matches!(
-                manual_moderation::find_batch(&state.pool, msg.chat.id.0, msg.id.0).await,
-                Ok(None)
-            ) {
+            // Фаза 3: sender-команды теперь тоже создают batch-строку,
+            // поэтому сам факт батча не означает пользовательскую команду;
+            // повторную доставку разрешает reserve в execute().
+            let sender_batch = manual_moderation::sender_chat::command_exists(
+                &state.pool,
+                msg.chat.id.0,
+                msg.id.0,
+            )
+            .await
+            .unwrap_or(false);
+            let guard_blocks =
+                match manual_moderation::find_batch(&state.pool, msg.chat.id.0, msg.id.0).await {
+                    Ok(None) => false,
+                    Ok(Some(_)) => !sender_batch,
+                    Err(_) => true,
+                };
+            if guard_blocks {
                 send_reply(bot,msg,state,"Эта команда уже зарегистрирована для пользователя; отправь новую команду канала.").await?;
                 return Ok(());
             }
@@ -2105,6 +2118,16 @@ mod tests {
         .await
         .unwrap();
         assert!(!readable);
+        sqlx::query("delete from manual_moderation_events where chat_id=$1")
+            .bind(chat_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from manual_moderation_actions where chat_id=$1")
+            .bind(chat_id)
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("delete from manual_moderation_batches where chat_id=$1")
             .bind(chat_id)
             .execute(pool)
@@ -2216,7 +2239,7 @@ mod tests {
             .unwrap();
         assert_eq!(stub.effects.lock().unwrap().len(), 4);
         let operation_id: i64 = sqlx::query_scalar(
-            "select id from manual_sender_chat_operations where chat_id=$1 and sender_chat_id=$2 and status='unknown' order by id desc limit 1",
+            "select id from manual_moderation_actions where chat_id=$1 and target_kind='sender_chat' and target_user_id=$2 and status='unknown' order by id desc limit 1",
         )
         .bind(chat_id)
         .bind(first_channel)
@@ -2250,7 +2273,7 @@ mod tests {
         .await
         .unwrap();
         let reconciled: (String, i64, String, Option<String>) = sqlx::query_as(
-            "select status,reconciled_by,resolution,reconciliation_note from manual_sender_chat_operations where id=$1",
+            "select a.status,o.reconciled_by,o.resolution,o.reconciliation_note from manual_moderation_actions a join manual_moderation_operations o on o.action_id=a.id where a.id=$1",
         )
         .bind(operation_id)
         .fetch_one(pool)
@@ -2312,7 +2335,7 @@ mod tests {
         .unwrap();
         *stub.ack_false.lock().unwrap() = false;
         let status: String = sqlx::query_scalar(
-            "select status from manual_sender_chat_operations where chat_id=$1 and sender_chat_id=$2 order by id desc limit 1",
+            "select status from manual_moderation_actions where chat_id=$1 and target_kind='sender_chat' and target_user_id=$2 order by id desc limit 1",
         )
         .bind(chat_id)
         .bind(second_channel)
@@ -2328,7 +2351,7 @@ mod tests {
                 .any(|value| value.as_str().unwrap_or("").contains("не подтвердил"))
         );
         let operation_id: i64 = sqlx::query_scalar(
-            "select id from manual_sender_chat_operations where chat_id=$1 and sender_chat_id=$2 and status='unknown' order by id desc limit 1",
+            "select id from manual_moderation_actions where chat_id=$1 and target_kind='sender_chat' and target_user_id=$2 and status='unknown' order by id desc limit 1",
         )
         .bind(chat_id)
         .bind(second_channel)
@@ -2343,13 +2366,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let status: String =
-            sqlx::query_scalar("select status from manual_sender_chat_operations where id=$1")
+        let status: String = sqlx::query_scalar(
+            "select case status when 'processing' then 'started' else status end from manual_moderation_actions where id=$1",
+        )
                 .bind(operation_id)
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(status, "succeeded");
+        assert_eq!(status, "applied");
 
         // Crash сразу после reserve: started подтверждается только после grace.
         let request = Request {
@@ -2373,7 +2397,9 @@ mod tests {
         .await
         .unwrap();
         let status: String =
-            sqlx::query_scalar("select status from manual_sender_chat_operations where id=$1")
+            sqlx::query_scalar(
+                "select case status when 'processing' then 'started' else status end from manual_moderation_actions where id=$1",
+            )
                 .bind(started_id)
                 .fetch_one(pool)
                 .await
@@ -2386,7 +2412,7 @@ mod tests {
                 .contains("ещё может выполняться")
         }));
         sqlx::query(
-            "update manual_sender_chat_operations set created_at=now()-interval '3 minutes' where id=$1",
+            "update manual_moderation_actions set created_at=now()-interval '3 minutes' where id=$1",
         )
         .bind(started_id)
         .execute(pool)
@@ -2401,13 +2427,13 @@ mod tests {
         .await
         .unwrap();
         let resolved: (String, String) = sqlx::query_as(
-            "select status,resolution from manual_sender_chat_operations where id=$1",
+            "select a.status,o.resolution from manual_moderation_actions a join manual_moderation_operations o on o.action_id=a.id where a.id=$1",
         )
         .bind(started_id)
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(resolved.0, "succeeded");
+        assert_eq!(resolved.0, "applied");
         assert_eq!(resolved.1, "applied");
         assert_eq!(
             sender_chat::reserve(pool, &request).await.unwrap(),
@@ -2424,18 +2450,24 @@ mod tests {
         // список обязан оставаться постраничным и ограниченным по длине.
         let pagination_channel = -1_009_900_000_300i64;
         for index in 0..50 {
-            sqlx::query(
-                "insert into manual_sender_chat_operations(chat_id,command_message_id,sender_chat_id,actor_user_id,action,reason,status)
-                 values($1,$2,$3,$4,'ban',$5,'unknown')",
+            let long_reason = "длинная причина ".repeat(100);
+            let seeded = sender_chat::reserve(
+                pool,
+                &Request {
+                    chat_id,
+                    command_message_id: base + 20 + index,
+                    sender_chat_id: pagination_channel - i64::from(index),
+                    actor_user_id: 9002,
+                    action: Action::Ban,
+                    reason: Some(&long_reason),
+                },
             )
-            .bind(chat_id)
-            .bind(base + 20 + index)
-            .bind(pagination_channel - i64::from(index))
-            .bind(9002_i64)
-            .bind("длинная причина ".repeat(100))
-            .execute(pool)
             .await
             .unwrap();
+            let Reservation::Started(seeded_id) = seeded else {
+                panic!("pagination seed must reserve: {seeded:?}");
+            };
+            sender_chat::finish(pool, seeded_id, false).await.unwrap();
         }
         let replies_before = stub.replies.lock().unwrap().len();
         for (offset, args) in [(40, ""), (41, "7"), (42, "8")] {
@@ -2467,6 +2499,21 @@ mod tests {
             assert!(page.encode_utf16().count() <= 4096);
         }
 
+        sqlx::query("delete from manual_moderation_events where chat_id=$1")
+            .bind(chat_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from manual_moderation_actions where chat_id=$1")
+            .bind(chat_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from manual_moderation_batches where chat_id=$1")
+            .bind(chat_id)
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("delete from manual_sender_chat_operations where chat_id=$1")
             .bind(chat_id)
             .execute(pool)

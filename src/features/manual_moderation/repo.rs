@@ -380,7 +380,13 @@ async fn create_batch_inner(
 ) -> anyhow::Result<BatchCreation> {
     let mut tx = pool.begin().await?;
     super::sender_chat::lock_command(&mut tx, chat_id, source_message_id).await?;
-    let channel_command:bool=sqlx::query_scalar("select exists(select 1 from manual_sender_chat_operations where chat_id=$1 and command_message_id=$2)").bind(chat_id).bind(source_message_id).fetch_one(&mut *tx).await?;
+    let channel_command: bool = sqlx::query_scalar(
+        "select exists(select 1 from manual_moderation_batches b join manual_moderation_actions a on a.batch_id = b.id and a.target_kind = 'sender_chat' where b.chat_id=$1 and b.source_message_id=$2)",
+    )
+    .bind(chat_id)
+    .bind(source_message_id)
+    .fetch_one(&mut *tx)
+    .await?;
     anyhow::ensure!(!channel_command, "command already registered for a channel");
     let inserted: Option<(i64,)> = sqlx::query_as(
         r#"insert into manual_moderation_batches
@@ -1004,7 +1010,7 @@ pub async fn list_actions(
                   reason, case when status = 'applied' and expires_at <= now() then 'expired' else status end as status,
                   created_at, expires_at, supersedes_action_id, automatic
            from manual_moderation_actions
-           where chat_id = $1 and ($2::bigint is null or target_user_id = $2)
+           where chat_id = $1 and target_kind = 'user' and ($2::bigint is null or target_user_id = $2)
            order by created_at desc, id desc limit $3"#,
     )
     .bind(chat_id)
@@ -1079,7 +1085,7 @@ pub async fn active_restriction_action(
 ) -> anyhow::Result<Option<String>> {
     sqlx::query_scalar(
         r#"select action from manual_moderation_actions
-           where chat_id = $1 and target_user_id = $2 and status = 'applied'
+           where chat_id = $1 and target_kind = 'user' and target_user_id = $2 and status = 'applied'
              and action in ('mute', 'ban', 'auto_mute')
              and (expires_at is null or expires_at > now())
            order by created_at desc, id desc limit 1"#,
@@ -1127,7 +1133,8 @@ pub async fn latest_batch(
              and b.command in ('mute', 'ban', 'warn', 'unmute', 'unban', 'unwarn')
              and exists (
                select 1 from manual_moderation_events e
-               where e.batch_id = b.id and e.action_id is not null
+               join manual_moderation_actions a on a.id = e.action_id
+               where e.batch_id = b.id and a.target_kind = 'user'
                  and e.event in ('applied', 'revoked')
              )
            order by b.created_at desc, b.id desc limit 1"#,
