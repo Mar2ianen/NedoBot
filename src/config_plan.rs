@@ -341,7 +341,7 @@ fn diff_values(
 
 /// Compute the deterministic plan between an observed snapshot and the
 /// desired configuration. Pure: same inputs always produce byte-identical
-/// change ordering (sorted by construction).
+/// change ordering (sorted by path).
 pub fn plan(
     desired: &DesiredConfig,
     desired_document: &toml::Value,
@@ -354,6 +354,10 @@ pub fn plan(
         Some(desired_document),
         &mut changes,
     );
+    // DFS over sorted sibling keys is not lexicographic path order when
+    // one key is a prefix of another ("a" < "a-b" but "a.z" > "a-b");
+    // sort explicitly so the ordering guarantee holds for all keys.
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
 
     let required = required_secret_names(desired);
     let presence = SecretsPresence {
@@ -575,5 +579,194 @@ mod tests {
             presence.missing(required.iter().map(String::as_str)),
             vec!["B_KEY", "C_KEY"]
         );
+    }
+    #[cfg(feature = "moderation")]
+    fn toml_value_strategy() -> impl proptest::strategy::Strategy<Value = toml::Value> {
+        use proptest::prelude::*;
+
+        proptest::strategy::Just(toml::Value::String("ordinary".to_string())).prop_recursive(
+            4,
+            24,
+            4,
+            |value| {
+                let key = prop_oneof![
+                    Just("a".to_string()),
+                    Just("a-b".to_string()),
+                    Just("alpha".to_string()),
+                    Just("beta".to_string()),
+                    Just("count".to_string()),
+                    Just("enabled".to_string()),
+                    Just("name".to_string()),
+                    Just("nested".to_string()),
+                ];
+                prop_oneof![
+                    1 => Just(toml::Value::String("ordinary".to_string())),
+                    1 => any::<i64>().prop_map(toml::Value::Integer),
+                    1 => any::<bool>().prop_map(toml::Value::Boolean),
+                    2 => proptest::collection::vec(value.clone(), 0..=3)
+                        .prop_map(toml::Value::Array),
+                    3 => proptest::collection::btree_map(key, value, 0..=3)
+                        .prop_map(|entries| { toml::Value::Table(entries.into_iter().collect()) }),
+                ]
+            },
+        )
+    }
+
+    #[cfg(feature = "moderation")]
+    fn fixed_runner() -> proptest::test_runner::TestRunner {
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08);
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })
+    }
+
+    #[test]
+    #[cfg(feature = "moderation")]
+    fn property_diff_is_deterministic_sorted_and_empty_for_identical_docs() {
+        use proptest::prelude::*;
+
+        let desired = example_desired();
+        let required = required_secret_names(&desired);
+        let scope = desired.mcp_scope().ok();
+        let strategy = (toml_value_strategy(), toml_value_strategy());
+        let mut runner = fixed_runner();
+        runner
+            .run(&strategy, |(desired_doc, observed_doc)| {
+                // Wrap scalars into tables: the diff root is a document.
+                let wrap = |v: toml::Value| {
+                    let mut table = toml::Table::new();
+                    table.insert("root".to_string(), v);
+                    toml::Value::Table(table)
+                };
+                let (desired_doc, observed_doc) = (wrap(desired_doc), wrap(observed_doc));
+                let observed = ObservedConfig {
+                    document: Some(observed_doc.clone()),
+                    secrets_present: required.clone(),
+                    mcp_scope: scope.clone(),
+                };
+                let first = plan(&desired, &desired_doc, &observed).unwrap();
+                let second = plan(&desired, &desired_doc, &observed).unwrap();
+                prop_assert_eq!(&first, &second);
+                let paths: Vec<&str> = first.changes.iter().map(|c| c.path.as_str()).collect();
+                let mut sorted = paths.clone();
+                sorted.sort_unstable();
+                prop_assert_eq!(paths, sorted);
+
+                let identical = ObservedConfig {
+                    document: Some(desired_doc.clone()),
+                    ..observed.clone()
+                };
+                let identity = plan(&desired, &desired_doc, &identical).unwrap();
+                prop_assert!(identity.changes.is_empty(), "{:?}", identity.changes);
+                Ok(())
+            })
+            .expect("diff determinism property");
+    }
+
+    #[test]
+    #[cfg(feature = "moderation")]
+    fn property_sensitive_values_never_render_in_plan() {
+        use proptest::prelude::*;
+
+        let desired = example_desired();
+        let required = required_secret_names(&desired);
+        let sensitive_keys = prop_oneof![
+            Just("api_key"),
+            Just("password"),
+            Just("db_token"),
+            Just("secret_value"),
+            Just("credential"),
+            Just("nested_secret"),
+        ];
+        let strategy = (
+            sensitive_keys,
+            "[A-Z0-9]{6,10}",
+            proptest::collection::vec("[A-Z0-9]{6,10}", 1..=3),
+        );
+        let mut runner = fixed_runner();
+        runner
+            .run(&strategy, |(key, suffix, array_suffixes)| {
+                let sentinel = format!("LEAKME{suffix}");
+                let mut table = toml::Table::new();
+                table.insert(key.to_string(), toml::Value::String(sentinel.clone()));
+                table.insert(
+                    "nested".to_string(),
+                    toml::Value::Table(
+                        [(key.to_string(), toml::Value::String(sentinel.clone()))]
+                            .into_iter()
+                            .collect(),
+                    ),
+                );
+                table.insert(
+                    "search_mcp_args".to_string(),
+                    toml::Value::Array(
+                        array_suffixes
+                            .iter()
+                            .map(|s| toml::Value::String(format!("TOKEN=LEAKME{s}")))
+                            .collect(),
+                    ),
+                );
+                table.insert(
+                    "invite_url".to_string(),
+                    toml::Value::String(format!("https://t.me/+LEAKME{suffix}")),
+                );
+                table.insert(
+                    "proxy_url".to_string(),
+                    toml::Value::String(format!("https://user:LEAKME{suffix}@example.com")),
+                );
+                // Non-env-shaped sentinel: a misplaced secret value in an
+                // *_env field must redact (legit env names stay visible).
+                table.insert(
+                    "api_key_env".to_string(),
+                    toml::Value::String(format!("LEAKME{suffix}-not-an-env-name")),
+                );
+                let observed_doc = toml::Value::Table(table);
+                let observed = ObservedConfig {
+                    document: Some(observed_doc),
+                    secrets_present: required.clone(),
+                    mcp_scope: None,
+                };
+                let empty = toml::Value::Table(toml::Table::new());
+                let computed = plan(&desired, &empty, &observed).unwrap();
+                prop_assert!(!computed.changes.is_empty(), "generated doc must differ");
+                for change in &computed.changes {
+                    if let Some(before) = &change.before {
+                        prop_assert!(
+                            !before.contains("LEAKME"),
+                            "sensitive value leaked at {}: {before}",
+                            change.path
+                        );
+                    }
+                }
+                // Reverse direction: sentinels on the desired side must
+                // not render in `after` either.
+                let sentinel_doc = observed.document.clone().expect("observed doc");
+                let observed_empty = ObservedConfig {
+                    secrets_present: required.clone(),
+                    ..ObservedConfig::default()
+                };
+                let reverse = plan(&desired, &sentinel_doc, &observed_empty).unwrap();
+                prop_assert!(!reverse.changes.is_empty());
+                for change in &reverse.changes {
+                    if let Some(after) = &change.after {
+                        prop_assert!(
+                            !after.contains("LEAKME"),
+                            "sensitive value leaked at {}: {after}",
+                            change.path
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .expect("redaction property");
     }
 }
