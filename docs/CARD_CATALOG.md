@@ -68,7 +68,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 ## Что уже приближается к Metric/Person/Status/Evidence/Section/Action
 
 - **Section/Kv** — `stats/document.rs` (только stats; только top_* собирают многоколоночные таблицы мимо него (user_stats — через Section)).
-- **Person** — `UserPresentation` + `display_name()` в stats; дубли в reports (`display_name*`), spam_review (SQL coalesce), manual moderation (сырой ID). Четыре реализации «имя пользователя».
+- **Person** — `UserPresentation` в stats (единый `profile_url_for` для Rich/HTML); дубли отображения имени в reports (`display_name*`) и spam_review (SQL coalesce) остаются; ручная модерация получает кликабельные Person-сегменты через тот же `profile_url_for` (label — `@username` или числовой id, display name в действиях не хранится).
 - **Metric** — типа нет; значения `i64/f64/String`, проценты считаются в renderer (D1).
 - **Status/Evidence** — строки (`UserModerationSummary`, humanize-словари reports/spam_review), не typed evidence-блоки.
 - **Action** — только клавиатуры (reports, spam_review, captcha). Других `InlineKeyboardMarkup` в проекте нет.

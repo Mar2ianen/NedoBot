@@ -22,6 +22,19 @@
 //! fetched, or could not fetch, live evidence yet) denies with
 //! `evidence_unavailable = true` unless a configured identity already
 //! allowed the action in the first phase.
+//!
+//! Grants layer (designed, not yet implemented): per-kind opt-in grants
+//! will arrive as facts populated from instance/chat configuration by
+//! adapters, coordinated with the teloxide-auth subject contract
+//! (teloxide-fork #603) so this module never grows a parallel identity
+//! or grant store. Precedence to preserve when grants land: a grant
+//! never substitutes live Telegram restrict rights for effect kinds
+//! (`ManualModerationKind::requires_restrict_right` keeps requiring
+//! actor + bot restrict rights); grants may only add actor-side
+//! capability for non-effect kinds (warn/unwarn/read-log/review),
+//! always within the decision `Scope` (instance/chat/topic) and
+//! fail-closed when grant facts are absent. No grant storage is read
+//! in this slice, and no access widens without that coordinated step.
 
 /// Which MCP transport a call arrived over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
