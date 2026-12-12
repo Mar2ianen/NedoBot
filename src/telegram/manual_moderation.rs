@@ -611,64 +611,35 @@ async fn resolve_target_requests(
     candidates: &[String],
     reply_user_id: Option<i64>,
 ) -> anyhow::Result<Vec<Target>> {
-    let mut targets: Vec<Target> = Vec::new();
+    use crate::features::manual_moderation::target_resolution::ResolvedTargetInput;
+    // Адаптер только разрешает входы (PG lookup username); валидация,
+    // дедупликация и лимит — чистый target_resolution::build_targets.
+    let mut inputs = Vec::with_capacity(candidates.len() + 1);
     for candidate in candidates {
-        let target = if let Some(username) = candidate.strip_prefix('@') {
+        if let Some(username) = candidate.strip_prefix('@') {
             let username = username.to_ascii_lowercase();
             let user_id = manual_moderation::find_username(pool, chat_id, &username)
                 .await?
                 .ok_or_else(|| {
                     anyhow::anyhow!("@{username} не найден среди известных участников этого чата")
                 })?;
-            Target::username(user_id, username)
+            inputs.push(ResolvedTargetInput::Username { username, user_id });
         } else {
             let user_id = candidate
                 .parse::<i64>()
                 .map_err(|_| anyhow::anyhow!("цель должна быть Telegram ID или @username"))?;
-            Target::numeric(user_id)
-        };
-        anyhow::ensure!(
-            !crate::telegram::identity::is_channel_sender_proxy(target.user_id),
-            "Это технический отправитель канала. Используй /ban или /unban по reply на комментарий канала."
-        );
-        if target.user_id <= 0 {
-            anyhow::bail!("Telegram ID должен быть положительным");
+            inputs.push(ResolvedTargetInput::Numeric(user_id));
         }
-        merge_target(&mut targets, target)?;
     }
     if let Some(user_id) = reply_user_id {
-        if user_id <= 0 {
-            anyhow::bail!("Telegram ID должен быть положительным");
-        }
-        merge_target(&mut targets, Target::reply(user_id))?;
+        inputs.push(ResolvedTargetInput::Reply(user_id));
     }
-    if targets.len() > MAX_TARGETS_PER_BATCH {
-        anyhow::bail!("за один раз можно указать не больше {MAX_TARGETS_PER_BATCH} пользователей");
-    }
-    Ok(targets)
-}
-
-fn merge_target(targets: &mut Vec<Target>, incoming: Target) -> anyhow::Result<()> {
-    if let Some(existing) = targets
-        .iter_mut()
-        .find(|existing| existing.user_id == incoming.user_id)
-    {
-        // A username in the same command is the stricter provenance: keep the
-        // live ownership check even if the same numeric ID was also given.
-        if incoming.requested_username().is_some() {
-            if existing.requested_username().is_some()
-                && existing.requested_username() != incoming.requested_username()
-            {
-                anyhow::bail!(
-                    "для одного пользователя указаны разные username; используй reply или Telegram ID"
-                );
-            }
-            *existing = incoming;
-        }
-        return Ok(());
-    }
-    targets.push(incoming);
-    Ok(())
+    crate::features::manual_moderation::target_resolution::build_targets(
+        inputs,
+        MAX_TARGETS_PER_BATCH,
+        crate::telegram::identity::is_channel_sender_proxy,
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 async fn checked_targets(

@@ -3086,6 +3086,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "teloxide-moderation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "teloxide-statistics"
 version = "0.2.0"
 source = "git+https://github.com/Mar2ianen/teloxide-statistics?rev=7e2a5859849044121b9e693bc1ed36e7440db139#7e2a5859849044121b9e693bc1ed36e7440db139"
@@ -3142,6 +3152,7 @@ dependencies = [
  "sqlx",
  "teloxide",
  "teloxide-antispam",
+ "teloxide-moderation",
  "teloxide-statistics",
  "teloxide-url",
  "tempfile",
