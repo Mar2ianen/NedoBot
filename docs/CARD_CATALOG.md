@@ -33,7 +33,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 
 | Поверхность | Entry render | Форматы | Фикстуры | Расхождения с CARD_STYLE (backlog) |
 |---|---|---|---|---|
-| `/stats_day|week|month`, `/status` | `render_rich::chat_stats`, `render_html::chat_stats` | Rich HTML-строка, HTML | **golden** (`fixtures/stats_day.{rich,html}.golden.txt`) | **D1** *(fixed)*: метрики вынесены в `ChatStatsReportData::derived_metrics()` (модель), renderer только форматируют. **D3**: HTML bot-comments без ссылки при Rich-ссылке. |
+| `/stats_day|week|month`, `/status` | `render_rich::chat_stats`, `render_html::chat_stats` | Rich HTML-строка, HTML | **golden** (`fixtures/stats_day.{rich,html}.golden.txt`) | **D1** *(fixed)*: метрики вынесены в `ChatStatsReportData::derived_metrics()` (модель), renderer только форматируют. |
 | `/userstats`, `/userstatus`, `/me` | `render_rich::user_stats`, `render_html::user_stats` | Rich, HTML | **golden** (`fixtures/userstats.{rich,html}.golden.txt`) | **D5**: Person-представления расходятся (Rich t.me-username, HTML всегда tg://user?id). **D7**: `avatar_url` обогащается, но не используется (мёртвая ветка). |
 | `/topmsg`, `/bottommsg` | `ranked_users` (Rich), HTML-список | Rich, HTML | contains | |
 | `/topword` | `top_word` в обоих | Rich-таблица без шапки, HTML-список | **golden** (`fixtures/topword.{rich,html}.golden.txt`) | Соответствует образцу; плотность HTML/Rich различается бейджами статуса (не блокер). |
