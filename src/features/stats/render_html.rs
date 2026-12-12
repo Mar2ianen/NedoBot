@@ -580,11 +580,9 @@ pub fn user_stats(
             },
         ],
     };
-    let mut report = format!(
-        "<b>{}</b>\n{}\n",
-        strings.user_stats_title,
-        data.user.linked_with_badges()
-    );
+    // D4: один заголовок — кликабельное имя (как Rich <h1>), без дубля
+    // «Статистика пользователя» перед ним (CARD_STYLE §2).
+    let mut report = format!("{}\n", data.user.linked_with_badges());
     report.push_str(&head.emit_html());
     report.push_str("\n\n");
     report.push_str(&activity.emit_html());
@@ -810,9 +808,7 @@ mod tests {
     }
     #[test]
     fn ranked_users_empty_uses_localized_no_data() {
-        let data = TopMessagesReportData {
-            users: Vec::new(),
-        };
+        let data = TopMessagesReportData { users: Vec::new() };
         let en = ranked_users(&data, "Title", &StatsStrings::english());
         assert!(en.contains("No data."), "{en}");
         assert!(!en.contains("Нет данных"), "{en}");
