@@ -338,6 +338,8 @@ fn render(
         "CHECKING"
     } else if has_error || timed_out_core {
         "UNAVAILABLE"
+    } else if snapshot.shutdown {
+        "SHUTTING DOWN"
     } else if has_warning || (final_frame && snapshot.busy) {
         "DEGRADED"
     } else if missing_core || stale_core {
@@ -419,6 +421,31 @@ mod tests {
             assert!(text.contains("Agent /ask:"), "{text}");
             assert!(!text.contains("MCP"), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn shutting_down_beats_degraded_but_not_unavailable() {
+        let state = ping_state(false, None);
+        let health = HealthRegistry::new();
+        health.mark_shutdown();
+        let snapshot = health.snapshot();
+        assert!(snapshot.shutdown);
+        let text = render(&snapshot, &state, Mode::Public, true, Some(5));
+        assert!(text.contains("Итог: SHUTTING DOWN"), "{text}");
+
+        // A failing core component still wins over the shutdown marker.
+        let mut snapshot = health.snapshot();
+        snapshot.checks.insert(
+            "postgres",
+            crate::features::health::CheckSample {
+                status: HealthStatus::Unavailable,
+                detail: String::new(),
+                elapsed_ms: Some(1),
+                observed_at: Instant::now(),
+            },
+        );
+        let text = render(&snapshot, &state, Mode::Public, true, Some(5));
+        assert!(text.contains("Итог: UNAVAILABLE"), "{text}");
     }
 
     #[test]
