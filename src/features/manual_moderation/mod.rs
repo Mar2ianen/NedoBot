@@ -4,8 +4,8 @@ pub mod types;
 
 #[allow(unused_imports)]
 pub use executor::{
-    EffectOutcome, ModerationStore, PgModerationStore, TargetOutcome, TelegramEffectPort,
-    execute_restriction_batch,
+    EffectOutcome, ModerationStore, PgModerationStore, RevokeOutcome, RevokeStore, TargetOutcome,
+    TelegramEffectPort, execute_restriction_batch, execute_revoke_batch,
 };
 pub use repo::{
     ActionPreparation, ActionRecord, BatchClaim, BatchCreation, PreparedAction,

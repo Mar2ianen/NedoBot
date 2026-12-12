@@ -9,7 +9,10 @@ use sqlx::PgPool;
 use super::repo::{self, ActionPreparation};
 use super::types::SanctionKind;
 
-pub use teloxide_moderation::{EffectOutcome, ModerationStore, TargetOutcome, TelegramEffectPort};
+pub use teloxide_moderation::{
+    EffectOutcome, ModerationStore, PreparedRevoke, RevokeOutcome, RevokePreparation, RevokeStore,
+    TargetOutcome, TelegramEffectPort,
+};
 
 /// PostgreSQL store adapter over the existing repo functions.
 pub struct PgModerationStore {
@@ -79,6 +82,97 @@ impl ModerationStore for PgModerationStore {
             .await
             .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
     }
+}
+
+#[async_trait]
+impl RevokeStore for PgModerationStore {
+    async fn claim_revokes(
+        &self,
+        preparation: &RevokePreparation,
+    ) -> Result<Vec<Option<PreparedRevoke>>, teloxide_moderation::Error> {
+        let claimed = repo::claim_restriction_revokes_batch(
+            &self.pool,
+            preparation.batch_id,
+            preparation.chat_id,
+            &preparation.target_user_ids,
+            preparation.actor_user_id,
+            &preparation.expected_action,
+        )
+        .await
+        .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))?;
+        Ok(claimed
+            .into_iter()
+            .map(|prepared| {
+                prepared.map(|prepared| PreparedRevoke {
+                    operation_id: prepared.operation_id,
+                    action_id: prepared.action.id,
+                    action: prepared.action.action,
+                    operation_status: prepared.operation_status,
+                })
+            })
+            .collect())
+    }
+
+    async fn start_revoke(&self, operation_id: i64) -> Result<bool, teloxide_moderation::Error> {
+        repo::start_restriction_revoke(&self.pool, operation_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+
+    async fn finish_revoke(
+        &self,
+        batch_id: i64,
+        action_id: i64,
+        actor_user_id: i64,
+        applied: bool,
+        unknown: bool,
+        reason: Option<&str>,
+    ) -> Result<(), teloxide_moderation::Error> {
+        repo::finish_restriction_revoke(
+            &self.pool,
+            batch_id,
+            action_id,
+            actor_user_id,
+            applied,
+            unknown,
+            reason,
+        )
+        .await
+        .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+}
+
+/// Host-facing revoke wrapper preserving the historical call shape.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_revoke_batch<T>(
+    store: &PgModerationStore,
+    telegram: &T,
+    batch_id: i64,
+    chat_id: i64,
+    target_user_ids: &[i64],
+    actor_user_id: i64,
+    expected_action: &str,
+    reason: Option<&str>,
+) -> anyhow::Result<Vec<RevokeOutcome>>
+where
+    T: TelegramEffectPort,
+{
+    let preparation = RevokePreparation {
+        batch_id,
+        chat_id,
+        target_user_ids: target_user_ids.to_vec(),
+        actor_user_id,
+        expected_action: expected_action.to_string(),
+    };
+    teloxide_moderation::execute_revoke_batch(
+        store,
+        telegram,
+        &preparation,
+        target_user_ids,
+        reason,
+    )
+    .await
+    .map_err(anyhow::Error::from)
 }
 
 /// Host-facing wrapper preserving the historical call shape (borrowed
