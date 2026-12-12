@@ -1,0 +1,113 @@
+{
+  "blocks": [
+    {
+      "type": "heading",
+      "text": "🚨 Новый репорт",
+      "size": 2
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "↗ Оригинал сообщения",
+          "url": "https://t.me/c/123/7",
+          "type": "url"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Цель: ",
+          "type": "bold"
+        },
+        {
+          "text": "<Target&>",
+          "url": "tg://user?id=2",
+          "type": "url"
+        },
+        " · id=2"
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Репортёр: ",
+          "type": "bold"
+        },
+        "Reporter",
+        " · id=1"
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Сообщение: ",
+          "type": "bold"
+        },
+        "текст · ",
+        {
+          "text": "2025-01-01 03:00",
+          "unix_time": 1735689600,
+          "date_time_format": "Dt",
+          "type": "date_time"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Причина: ",
+          "type": "bold"
+        },
+        "<реклама & \"бан\">"
+      ]
+    },
+    {
+      "type": "expandable_blockquote",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "text": [
+            "цитата <b>& \"кавычки\""
+          ]
+        }
+      ],
+      "credit": "исходное сообщение"
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Профиль: ",
+          "type": "bold"
+        },
+        "статус: участник · описание: bio <i>& \"x\" · сейчас в чате"
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Активность: ",
+          "type": "bold"
+        },
+        "сообщений: 1, ответов: 0, ссылок: 0, медиа: 0; первое появление: нет; последнее сообщение: нет; статус наблюдался: нет"
+      ]
+    },
+    {
+      "type": "paragraph",
+      "text": [
+        {
+          "text": "Антиспам: ",
+          "type": "bold"
+        },
+        "оценка спама: 0"
+      ]
+    }
+  ]
+}

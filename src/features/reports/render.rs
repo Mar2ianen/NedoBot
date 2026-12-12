@@ -885,4 +885,37 @@ mod tests {
             include_str!("fixtures/report.rich.json.golden.txt")
         );
     }
+    fn escaping_card() -> ReportCard {
+        let mut card = card();
+        card.reason = "<реклама & \"бан\">".to_owned();
+        card.target_text = Some("цитата <b>& \"кавычки\"".to_owned());
+        card.profile_bio = Some("bio <i>& \"x\"".to_owned());
+        card.profile_first_name = Some("<Target&>".to_owned());
+        card
+    }
+
+    #[test]
+    fn report_escaping_matches_golden_fixtures() {
+        let card = escaping_card();
+        let html = render_report_html_fallback(&card, &test_time());
+        let rich = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&render_report(&card, &test_time())).unwrap()
+        );
+        if std::env::var_os("GOLDEN_DUMP").is_some() {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/features/reports/fixtures");
+            std::fs::write(dir.join("report_escaping.html.golden.txt"), &html).unwrap();
+            std::fs::write(dir.join("report_escaping.rich.json.golden.txt"), &rich).unwrap();
+            return;
+        }
+        assert_eq!(
+            html,
+            include_str!("fixtures/report_escaping.html.golden.txt")
+        );
+        assert_eq!(
+            rich,
+            include_str!("fixtures/report_escaping.rich.json.golden.txt")
+        );
+    }
 }

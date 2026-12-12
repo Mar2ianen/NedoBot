@@ -1042,4 +1042,51 @@ mod tests {
             include_str!("fixtures/stats_day.html.golden.txt"),
         );
     }
+    fn golden_top_word() -> TopWordReportData {
+        TopWordReportData {
+            word: "<слово&>".to_string(),
+            users: vec![
+                TopWordUser {
+                    user: UserPresentation {
+                        user_id: 7,
+                        display_name: "<Имя&>".to_string(),
+                        is_bot: false,
+                        status: None,
+                        is_admin: false,
+                        is_present: Some(true),
+                    },
+                    username: Some("artem".to_string()),
+                    occurrences: 12,
+                },
+                TopWordUser {
+                    user: UserPresentation {
+                        user_id: 9,
+                        display_name: "Без ника".to_string(),
+                        is_bot: false,
+                        status: None,
+                        is_admin: false,
+                        is_present: None,
+                    },
+                    username: None,
+                    occurrences: 3,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn topword_matches_golden_fixtures() {
+        let data = golden_top_word();
+        let strings = StatsStrings::russian();
+        golden_check(
+            "topword.rich.golden.txt",
+            &top_word(&data, &strings),
+            include_str!("fixtures/topword.rich.golden.txt"),
+        );
+        golden_check(
+            "topword.html.golden.txt",
+            &crate::features::stats::render_html::top_word(&data, &strings),
+            include_str!("fixtures/topword.html.golden.txt"),
+        );
+    }
 }
