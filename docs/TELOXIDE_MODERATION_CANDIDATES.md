@@ -256,3 +256,55 @@ Decision/captcha стейтмашины, тексты/рендер, spam-мет�
 - Не трогать spam-разметку как побочный эффект, кроме явной записи после
   `Applied` в auto-пути.
 - Никаких глобальных/кросс-чатовых санкций: scope всегда `(chat, target)`.
+
+## Фаза 2b: captcha — решение оставить tx-held lock (2026-12-12)
+
+Captcha restrict/restore/ban теперь идут через тот же
+`restriction_port` (общие хелперы Telegram-эффектов; классификацию
+`EffectOutcome` капча не использует — ошибки по-прежнему пробрасываются
+как раньше), но durable
+intent **не** переезжает в manual-ledger executor. Зафиксированное
+решение и его основания:
+
+- **Сериализация важнее единообразия.** `ensure_verification_state`
+  держит `lock_automatic_restriction_restore` (target-lock в транзакции)
+  через сам Telegram-эффект и ре-чек источника после него; то же делает
+  `finish_captcha_solution`. `restore_after_failed_delivery` берёт тот
+  же lock, но источник после restore не пере-проверяет (осознанная
+  асимметрия существующего кода, не меняется здесь). Executor-цикл prepare→start→effect→finish с короткими
+  транзакциями эту гарантию не воспроизводит: между `finish` и
+  пометкой challenge окно, в котором ручная мера может лечь поверх
+  капчи или наоборот. Замена tx-held lock на lease-основанную модель —
+  отдельное изменение с собственными concurrency-тестами, не попутная
+  замена в этом срезе.
+- **Durable intent у капчи уже есть**: challenge-строка с lease на
+  setup, статусы (`preparing/setting_up/pending/solving/passed/failed/overridden/setup_failed/expiring/expired`) и
+  маркер `restriction_applied_at` дают ту же идемпотентность и
+  восстановление после краша, что intent+operation у ручных санкций:
+  просроченный setupLease → повторный `ensure_verification_state`
+  re-check'ает live-состояние и источник.
+- **Restore-семантика отличается от manual**: капча восстанавливает
+  исторический снимок прав (`restore_permissions` в challenge), manual
+  revoke — актуальный chat default. Executor-порт это выражает
+  (`PermissionsSnapshot` в дизайне выше), но переезд на executor без
+  вынесения snapshot в prepare-шаг потерял бы снимок при краше между
+  restrict и его записью.
+- **Undo/revoke капчи не существует как операции**: `finish`/expire
+  сами решают restore-vs-ban по live-состоянию и `ban_on_failure`;
+  универсальный undo-цикл executor'а здесь не нужен и создал бы
+  вторую машину состояний поверх challenge-стейтмашины.
+
+Что изменилось в этом срезе: все пять Telegram-эффектов капчи
+(restrict при выдаче, restore снимка, ban при неуспехе, пара
+ban+unban как kick) идут через `telegram::restriction_port`
+(`apply_mute`/`restrict_member`/`apply_ban`/`unban_member`) с той же
+пробросной семантикой ошибок (`RequestError` → `anyhow`, как раньше);
+классификация `Unknown` для капчи по-прежнему выводится lease/source
+recheck'ами challenge-машины, а не `EffectOutcome`.
+
+Условия пересмотра: если Storage V2 даст транзакционный lock-scope,
+эквивалентный текущему advisory+tx паттерну, или капча получит
+требование единого modlog с ручными мерами — тогда переносить на
+executor prepare/start/finish с lock внутри prepare. До тех пор
+tx-held lock остаётся осознанным исключением, задокументированным
+здесь, а не недоделкой.

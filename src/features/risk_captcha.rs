@@ -2,8 +2,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Row, postgres::PgRow};
 use teloxide::{
     payloads::{
-        EditEphemeralMessageReplyMarkupSetters, EditEphemeralMessageTextSetters,
-        RestrictChatMemberSetters, SendMessageSetters, UnbanChatMemberSetters,
+        EditEphemeralMessageReplyMarkupSetters, EditEphemeralMessageTextSetters, SendMessageSetters,
     },
     prelude::{Bot, Requester},
     types::{
@@ -14,6 +13,7 @@ use teloxide::{
 use uuid::Uuid;
 
 use crate::features::new_user_audit::repo::NewUserAuditJob;
+use crate::telegram::restriction_port::{apply_ban, apply_mute, restrict_member, unban_member};
 
 const MAX_WRONG_ANSWERS: i32 = 3;
 const MAX_SETUP_ATTEMPTS: i32 = 5;
@@ -935,13 +935,7 @@ async fn ensure_verification_state(
                 tx.commit().await?;
                 return Ok(None);
             }
-            bot.restrict_chat_member(
-                ChatId(challenge.chat_id),
-                UserId(challenge.user_id as u64),
-                ChatPermissions::empty(),
-            )
-            .use_independent_chat_permissions(true)
-            .await?;
+            apply_mute(bot, ChatId(challenge.chat_id), challenge.user_id, None).await?;
             // Message edits and normal labels do not share the target lock.
             // Recheck after the external effect and restore if the source became
             // stale while Telegram was processing the restriction.
@@ -982,12 +976,13 @@ async fn ensure_verification_state(
 }
 
 async fn restore_permissions(bot: &Bot, challenge: &CaptchaChallenge) -> anyhow::Result<()> {
-    bot.restrict_chat_member(
+    restrict_member(
+        bot,
         ChatId(challenge.chat_id),
-        UserId(challenge.user_id as u64),
+        challenge.user_id,
         challenge.restore_permissions.clone(),
+        None,
     )
-    .use_independent_chat_permissions(true)
     .await?;
     Ok(())
 }
@@ -1353,8 +1348,7 @@ async fn expire_claimed_challenge(
                 remove_captcha_card(bot, challenge).await;
                 return Ok(());
             }
-            bot.ban_chat_member(ChatId(challenge.chat_id), UserId(challenge.user_id as u64))
-                .await?;
+            apply_ban(bot, ChatId(challenge.chat_id), challenge.user_id, None).await?;
         }
         set_expired_in_tx(&mut tx, challenge.id).await?;
         tx.commit().await?;
@@ -1374,11 +1368,8 @@ async fn expire_claimed_challenge(
                 remove_captcha_card(bot, challenge).await;
                 return Ok(());
             }
-            bot.ban_chat_member(ChatId(challenge.chat_id), UserId(challenge.user_id as u64))
-                .await?;
-            bot.unban_chat_member(ChatId(challenge.chat_id), UserId(challenge.user_id as u64))
-                .only_if_banned(true)
-                .await?;
+            apply_ban(bot, ChatId(challenge.chat_id), challenge.user_id, None).await?;
+            unban_member(bot, ChatId(challenge.chat_id), challenge.user_id, true).await?;
         }
         ChatMemberKind::Left => {}
         _ => {
