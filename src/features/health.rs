@@ -80,6 +80,10 @@ pub struct HealthSnapshot {
     pub checks: BTreeMap<&'static str, CheckSample>,
     pub workers: BTreeMap<&'static str, WorkerSample>,
     pub busy: bool,
+    /// True once graceful shutdown has been requested (supervisor drain
+    /// started). Readiness is false from this point even while workers
+    /// are still draining.
+    pub shutdown: bool,
     pub revision: u64,
 }
 
@@ -88,6 +92,7 @@ pub struct HealthRegistry {
     checks: Mutex<BTreeMap<&'static str, CheckSample>>,
     workers: Mutex<BTreeMap<&'static str, WorkerSample>>,
     collecting: AtomicBool,
+    shutdown: AtomicBool,
     last_refresh: Mutex<Option<Instant>>,
     mcp_collecting: AtomicBool,
     revision: AtomicU64,
@@ -110,6 +115,7 @@ impl HealthRegistry {
             checks: Mutex::new(BTreeMap::new()),
             workers: Mutex::new(BTreeMap::new()),
             collecting: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             last_refresh: Mutex::new(None),
             mcp_collecting: AtomicBool::new(false),
             revision: AtomicU64::new(0),
@@ -149,12 +155,23 @@ impl HealthRegistry {
                 .unwrap_or_else(|err| err.into_inner())
                 .clone(),
             busy: self.is_busy(),
+            shutdown: self.is_shutdown(),
             revision: self.revision.load(Ordering::Relaxed),
         }
     }
 
     pub fn is_busy(&self) -> bool {
         self.collecting.load(Ordering::Acquire) || self.mcp_collecting.load(Ordering::Acquire)
+    }
+
+    pub fn mark_shutdown(&self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.notify();
+        }
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
     }
 
     fn set_check(
@@ -528,6 +545,12 @@ pub enum WorkerOutcome {
     Failed,
 }
 
+pub fn mark_shutdown() {
+    if let Some(registry) = HealthRegistry::global() {
+        registry.mark_shutdown();
+    }
+}
+
 pub fn worker_registered(name: &'static str) {
     if let Some(registry) = HealthRegistry::global() {
         registry.register_worker(name);
@@ -585,6 +608,18 @@ mod tests {
             health.snapshot().workers["synthetic"].consecutive_failures,
             0
         );
+    }
+
+    #[test]
+    fn shutdown_is_absent_until_marked_and_then_sticky() {
+        let health = HealthRegistry::new();
+        assert!(!health.snapshot().shutdown);
+        assert!(!health.is_shutdown());
+        health.mark_shutdown();
+        assert!(health.is_shutdown());
+        assert!(health.snapshot().shutdown);
+        health.mark_shutdown();
+        assert!(health.snapshot().shutdown);
     }
 
     #[test]

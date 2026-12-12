@@ -399,3 +399,48 @@ impl AsyncWrite for BoundedAvatarWriter {
         Poll::Ready(Ok(()))
     }
 }
+
+use crate::features::jobs::policy::WorkerPollPolicy;
+use crate::features::jobs::worker::{
+    PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
+};
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::prelude::Bot,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    if !config.avatar_embeddings_enabled {
+        return;
+    }
+    supervisor.spawn(
+        WorkerId::SpammerAvatarEmbedding,
+        move |shutdown| async move {
+            match enqueue_existing_spammer_avatars(&pool).await {
+                Ok(queued) => {
+                    tracing::info!(queued, "queued confirmed spammer avatars for embedding")
+                }
+                Err(_) => tracing::warn!(
+                    error_kind = "enqueue_failed",
+                    "failed to queue existing confirmed spammer avatars"
+                ),
+            }
+            run_poll_worker(
+                WorkerSpec::new(
+                    WorkerId::SpammerAvatarEmbedding,
+                    WorkerPollPolicy::new(worker_idle_seconds(), worker_error_seconds()),
+                ),
+                shutdown,
+                || async {
+                    match process_next_spammer_avatar_embedding(&bot, &pool, &config).await {
+                        Ok(true) => PollOutcome::Processed,
+                        Ok(false) => PollOutcome::Idle,
+                        Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                    }
+                },
+            )
+            .await;
+        },
+    );
+}
