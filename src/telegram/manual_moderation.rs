@@ -148,7 +148,7 @@ pub async fn handle(
         let targets = match resolve_target_ids(&state.pool, msg, &parsed).await {
             Ok(targets) => targets,
             Err(error) => {
-                send_reply(bot, msg, state, &error.to_string()).await?;
+                send_reply(bot, msg, state, &user_facing_error(&error)).await?;
                 return Ok(());
             }
         };
@@ -256,7 +256,7 @@ pub async fn handle(
             {
                 Ok(targets) => targets,
                 Err(error) => {
-                    send_reply(bot, msg, state, &error.to_string()).await?;
+                    send_reply(bot, msg, state, &user_facing_error(&error)).await?;
                     return Ok(());
                 }
             };
@@ -265,7 +265,7 @@ pub async fn handle(
         let ids = match resolve_target_ids(&state.pool, msg, &parsed).await {
             Ok(ids) => ids,
             Err(error) => {
-                send_reply(bot, msg, state, &error.to_string()).await?;
+                send_reply(bot, msg, state, &user_facing_error(&error)).await?;
                 return Ok(());
             }
         };
@@ -288,7 +288,7 @@ pub async fn handle(
             match maybe_check_targets(bot, &state.pool, msg.chat.id, kind, ids, None).await {
                 Ok(targets) => targets,
                 Err(error) => {
-                    send_reply(bot, msg, state, &error.to_string()).await?;
+                    send_reply(bot, msg, state, &user_facing_error(&error)).await?;
                     return Ok(());
                 }
             };
@@ -587,6 +587,25 @@ pub(super) async fn authorize_actor(
     match decide(subject, action, &resource, &scope, &facts(bot_can_restrict)) {
         decision if decision.is_allow() => Some(AuthorizedActor { user_id: actor_id }),
         _ => None,
+    }
+}
+
+/// Resolve/check failures mix user-authored validation texts (sent
+/// as-is) with internal DB failures, whose raw messages must not reach
+/// the user. Internal errors are logged with the full chain and
+/// collapsed to one generic text.
+fn user_facing_error(error: &anyhow::Error) -> String {
+    let internal = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<sqlx::Error>().is_some());
+    if internal {
+        tracing::error!(
+            ?error,
+            "manual moderation target resolution failed internally"
+        );
+        "Не удалось выполнить команду из-за внутренней ошибки. Попробуйте позже.".to_string()
+    } else {
+        error.to_string()
     }
 }
 
@@ -2922,6 +2941,24 @@ mod tests {
         assert!(html.contains(r#"<tg-time unix="1765401600""#), "{html}");
         assert!(html.contains("tg://user?id=42"), "{html}");
         assert!(!html.contains("11.12.2025"), "{html}");
+    }
+
+    #[test]
+    fn user_facing_error_hides_internal_db_errors() {
+        let validation = anyhow::anyhow!("цель должна быть Telegram ID или @username");
+        assert_eq!(
+            user_facing_error(&validation),
+            "цель должна быть Telegram ID или @username"
+        );
+        let internal: anyhow::Error = sqlx::Error::PoolClosed.into();
+        let wrapped = internal.context("resolve username");
+        let shown = user_facing_error(&wrapped);
+        assert!(
+            shown.contains("внутренней ошибки"),
+            "internal error text leaked: {shown}"
+        );
+        assert!(!shown.contains("PoolClosed"), "{shown}");
+        assert!(!shown.contains("closed"), "{shown}");
     }
 
     #[test]
