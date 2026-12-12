@@ -99,25 +99,57 @@ async fn handle_spam_review_callback(
     decision: &str,
 ) -> ResponseResult<()> {
     let reviewer_id = query.from.id.0 as i64;
-    let is_configured_reviewer = state.config.reviewer_user_ids().contains(&reviewer_id)
-        || state.config.owner_telegram_id == Some(reviewer_id);
-    let is_review_chat_admin = if is_configured_reviewer {
-        false
-    } else if let Some(review_chat_id) = callback_message_chat_id(query) {
-        match is_chat_admin(bot.inner(), review_chat_id, reviewer_id).await {
-            Ok(is_admin) => is_admin,
+    let subject = crate::features::permissions::AuthenticatedSubject::TelegramUser {
+        user_id: reviewer_id,
+        is_bot: query.from.is_bot,
+    };
+    let resource = crate::features::permissions::Resource::SpamReviewRequest { id: request_id };
+    let scope = match callback_message_chat_id(query) {
+        Some(chat_id) => crate::features::permissions::Scope::Chat { chat_id },
+        None => crate::features::permissions::Scope::Unknown,
+    };
+    let facts = |live_admin| crate::features::permissions::PolicyFacts {
+        owner_id: state.config.owner_telegram_id,
+        reviewer_ids: state.config.reviewer_user_ids(),
+        live_admin,
+    };
+    use crate::features::permissions::LiveAdminStatus;
+    let mut auth_decision = crate::features::permissions::decide(
+        subject,
+        crate::features::permissions::Action::DecideSpamReview,
+        &resource,
+        &scope,
+        &facts(LiveAdminStatus::NotFetched),
+    );
+    if !auth_decision.is_allow()
+        && auth_decision.evidence_unavailable()
+        && let crate::features::permissions::Scope::Chat {
+            chat_id: review_chat_id,
+        } = scope
+    {
+        let live = match is_chat_admin(bot.inner(), review_chat_id, reviewer_id).await {
+            Ok(true) => LiveAdminStatus::Admin,
+            Ok(false) => LiveAdminStatus::NotAdmin,
             Err(error) => {
                 tracing::warn!(%error, review_chat_id, reviewer_id, "failed to verify spam review callback actor");
-                bot.answer_callback_query(query.id.clone())
-                    .text("Не удалось проверить права администратора.")
-                    .await?;
-                return Ok(());
+                LiveAdminStatus::Unavailable
             }
+        };
+        auth_decision = crate::features::permissions::decide(
+            subject,
+            crate::features::permissions::Action::DecideSpamReview,
+            &resource,
+            &scope,
+            &facts(live),
+        );
+        if auth_decision.evidence_unavailable() {
+            bot.answer_callback_query(query.id.clone())
+                .text("Не удалось проверить права администратора.")
+                .await?;
+            return Ok(());
         }
-    } else {
-        false
-    };
-    if !is_configured_reviewer && !is_review_chat_admin {
+    }
+    if !auth_decision.is_allow() {
         bot.answer_callback_query(query.id.clone())
             .text("Недостаточно прав.")
             .await?;
@@ -221,7 +253,38 @@ async fn handle_report_callback(
     action: reports::ReportAction,
 ) -> ResponseResult<()> {
     let actor_id = query.from.id.0 as i64;
-    if !reports::is_admin_callback_actor(bot.inner(), &state.config, actor_id).await {
+    let subject = crate::features::permissions::AuthenticatedSubject::TelegramUser {
+        user_id: actor_id,
+        is_bot: query.from.is_bot,
+    };
+    let facts = |live_admin| crate::features::permissions::PolicyFacts {
+        owner_id: state.config.owner_telegram_id,
+        reviewer_ids: &[],
+        live_admin,
+    };
+    use crate::features::permissions::LiveAdminStatus;
+    let mut decision = crate::features::permissions::decide(
+        subject,
+        crate::features::permissions::Action::DecideReport,
+        &crate::features::permissions::Resource::Report { id: report_id },
+        &crate::features::permissions::Scope::DiscussionChat {
+            chat_id: state.config.discussion_chat_id,
+        },
+        &facts(LiveAdminStatus::NotFetched),
+    );
+    if !decision.is_allow() && decision.evidence_unavailable() {
+        let live = reports::live_admin_status(bot.inner(), &state.config, actor_id).await;
+        decision = crate::features::permissions::decide(
+            subject,
+            crate::features::permissions::Action::DecideReport,
+            &crate::features::permissions::Resource::Report { id: report_id },
+            &crate::features::permissions::Scope::DiscussionChat {
+                chat_id: state.config.discussion_chat_id,
+            },
+            &facts(live),
+        );
+    }
+    if !decision.is_allow() {
         bot.answer_callback_query(query.id.clone())
             .text("Недостаточно прав.")
             .await?;

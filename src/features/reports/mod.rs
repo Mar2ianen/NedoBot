@@ -563,29 +563,67 @@ pub fn parse_callback(data: &str) -> Option<(i64, ReportAction)> {
     (parts.next().is_none()).then_some((report_id, action))
 }
 
+/// Live discussion-chat admin evidence for the permission policy.
+/// Owner short-circuit stays in the policy layer (`is_admin_callback_actor`
+/// keeps the historical bool wrapper for existing callers/tests).
+pub async fn live_admin_status(
+    bot: &Bot,
+    config: &crate::config::Config,
+    user_id: i64,
+) -> crate::features::permissions::LiveAdminStatus {
+    use crate::features::permissions::LiveAdminStatus;
+    if user_id <= 0 {
+        return LiveAdminStatus::NotAdmin;
+    }
+    match bot
+        .get_chat_member(
+            ChatId(config.discussion_chat_id),
+            teloxide::types::UserId(user_id as u64),
+        )
+        .await
+    {
+        Ok(member) => {
+            if matches!(
+                member.kind,
+                ChatMemberKind::Administrator(_) | ChatMemberKind::Owner(_)
+            ) {
+                LiveAdminStatus::Admin
+            } else {
+                LiveAdminStatus::NotAdmin
+            }
+        }
+        Err(_) => LiveAdminStatus::Unavailable,
+    }
+}
+
 pub async fn is_admin_callback_actor(
     bot: &Bot,
     config: &crate::config::Config,
     user_id: i64,
 ) -> bool {
-    if user_id <= 0 {
-        return false;
-    }
-    if config.owner_telegram_id == Some(user_id) {
-        return true;
-    }
-    bot.get_chat_member(
-        ChatId(config.discussion_chat_id),
-        teloxide::types::UserId(user_id as u64),
+    use crate::features::permissions::{LiveAdminStatus, PolicyFacts};
+    let live = if config.owner_telegram_id == Some(user_id) {
+        LiveAdminStatus::NotFetched
+    } else {
+        live_admin_status(bot, config, user_id).await
+    };
+    crate::features::permissions::decide(
+        crate::features::permissions::AuthenticatedSubject::TelegramUser {
+            user_id,
+            is_bot: false,
+        },
+        crate::features::permissions::Action::DecideReport,
+        &crate::features::permissions::Resource::Report { id: 0 },
+        &crate::features::permissions::Scope::DiscussionChat {
+            chat_id: config.discussion_chat_id,
+        },
+        &PolicyFacts {
+            owner_id: config.owner_telegram_id,
+            reviewer_ids: &[],
+            live_admin: live,
+        },
     )
-    .await
-    .map(|member| {
-        matches!(
-            member.kind,
-            ChatMemberKind::Administrator(_) | ChatMemberKind::Owner(_)
-        )
-    })
-    .unwrap_or(false)
+    .is_allow()
 }
 
 pub async fn apply_action(
