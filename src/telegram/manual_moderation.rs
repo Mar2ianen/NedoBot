@@ -68,9 +68,7 @@ pub async fn handle(
         .await?;
         return Ok(());
     };
-    let Some(actor) =
-        authorize_actor(bot, msg.chat.id, actor.id, kind.requires_restrict_right()).await
-    else {
+    let Some(actor) = authorize_actor(bot, msg.chat.id, actor.id, manual_kind(kind)).await else {
         send_reply(bot, msg, state, "Недостаточно прав: проверь права администратора и разрешение бота ограничивать участников.").await?;
         return Ok(());
     };
@@ -515,11 +513,25 @@ async fn delete_configured_messages(
     }
 }
 
+fn manual_kind(kind: CommandKind) -> crate::features::permissions::ManualModerationKind {
+    use crate::features::permissions::ManualModerationKind as K;
+    match kind {
+        CommandKind::Warn => K::Warn,
+        CommandKind::Mute => K::Mute,
+        CommandKind::Ban => K::Ban,
+        CommandKind::Unmute => K::Unmute,
+        CommandKind::Unban => K::Unban,
+        CommandKind::Unwarn => K::Unwarn,
+        CommandKind::Undo => K::Undo,
+        CommandKind::Warns | CommandKind::Modlog => K::ReadLog,
+    }
+}
+
 pub(super) async fn authorize_actor(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
     actor_id: UserId,
-    requires_restrict_right: bool,
+    kind: crate::features::permissions::ManualModerationKind,
 ) -> Option<AuthorizedActor> {
     use crate::features::permissions::{
         Action, AuthenticatedSubject, DenyReason, PolicyDecision, PolicyFacts, Resource, Scope,
@@ -533,9 +545,7 @@ pub(super) async fn authorize_actor(
         user_id: actor_id.0 as i64,
         is_bot: false,
     };
-    let action = Action::ManualModerate {
-        requires_restrict_right,
-    };
+    let action = Action::ManualModerate { kind };
     let resource = Resource::ManualModerationBatch;
     let scope = Scope::Chat { chat_id: chat_id.0 };
     let facts = |bot_can_restrict: bool| PolicyFacts {
@@ -2927,5 +2937,28 @@ mod tests {
         assert!(html.contains("<tg-time unix="), "{html}");
         assert!(html.contains("tg://user?id=2"), "{html}");
         assert!(html.contains("tg://user?id=3"), "{html}");
+    }
+    #[test]
+    fn manual_kind_mapping_matches_legacy_restrict_table() {
+        use crate::features::permissions::ManualModerationKind as K;
+        for (command, expected_kind, expected_restrict) in [
+            (CommandKind::Warn, K::Warn, true),
+            (CommandKind::Mute, K::Mute, true),
+            (CommandKind::Ban, K::Ban, true),
+            (CommandKind::Unmute, K::Unmute, true),
+            (CommandKind::Unban, K::Unban, true),
+            (CommandKind::Undo, K::Undo, true),
+            (CommandKind::Unwarn, K::Unwarn, false),
+            (CommandKind::Warns, K::ReadLog, false),
+            (CommandKind::Modlog, K::ReadLog, false),
+        ] {
+            let kind = manual_kind(command);
+            assert_eq!(kind, expected_kind, "{command:?}");
+            assert_eq!(
+                kind.requires_restrict_right(),
+                expected_restrict,
+                "{command:?}"
+            );
+        }
     }
 }

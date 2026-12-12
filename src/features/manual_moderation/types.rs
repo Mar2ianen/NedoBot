@@ -42,13 +42,6 @@ impl CommandKind {
     pub fn mutates(self) -> bool {
         !matches!(self, Self::Warns | Self::Modlog)
     }
-
-    pub fn requires_restrict_right(self) -> bool {
-        matches!(
-            self,
-            Self::Mute | Self::Ban | Self::Warn | Self::Unmute | Self::Unban | Self::Undo
-        )
-    }
 }
 
 pub use teloxide_moderation::{
