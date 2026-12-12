@@ -321,7 +321,7 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
         strings.all_time, strings.latest_snapshot, strings.ranked_scope
     );
     if data.users.is_empty() {
-        report.push_str("\nНет данных.");
+        report.push_str(&format!("\n{}", strings.no_data));
         return report;
     }
     for (index, row) in data.users.iter().enumerate() {
@@ -807,5 +807,16 @@ mod tests {
         assert!(report.contains("<b>12</b> вхождений"));
         assert!(!report.contains("Топ употреблений слова"));
         assert!(!report.contains("За всё время"));
+    }
+    #[test]
+    fn ranked_users_empty_uses_localized_no_data() {
+        let data = TopMessagesReportData {
+            users: Vec::new(),
+        };
+        let en = ranked_users(&data, "Title", &StatsStrings::english());
+        assert!(en.contains("No data."), "{en}");
+        assert!(!en.contains("Нет данных"), "{en}");
+        let ru = ranked_users(&data, "Title", &StatsStrings::russian());
+        assert!(ru.contains("Нет данных."), "{ru}");
     }
 }
