@@ -149,7 +149,7 @@ pub struct AskFacts<'a> {
 /// lazily so the number/order of Telegram API calls is unchanged:
 /// evaluate with `NotFetched`, and only fetch live evidence when the
 /// first decision is a deny with `evidence_unavailable`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PolicyFacts<'a> {
     /// First configured owner (`[telegram].owners[0]` semantics in
     /// `Config`); `None` when no owner is configured.
@@ -793,6 +793,190 @@ mod tests {
                 evidence_unavailable: false,
             }
         );
+    }
+
+    #[test]
+    fn property_reviewer_membership_monotonically_allows() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08);
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(
+                &(
+                    1_i64..=i64::MAX,
+                    0_usize..4,
+                    proptest::arbitrary::any::<bool>(),
+                ),
+                |(user_id, live_index, is_bot)| {
+                    let live = match live_index {
+                        0 => LiveAdminStatus::NotAdmin,
+                        1 => LiveAdminStatus::Unavailable,
+                        2 => LiveAdminStatus::NotFetched,
+                        _ => LiveAdminStatus::Admin,
+                    };
+                    let subject = if is_bot {
+                        AuthenticatedSubject::BotSelf { user_id }
+                    } else {
+                        AuthenticatedSubject::TelegramUser { user_id, is_bot }
+                    };
+                    let without = PolicyFacts {
+                        owner_id: None,
+                        reviewer_ids: &[],
+                        live_admin: live,
+                        ..PolicyFacts::default()
+                    };
+                    let before = decide(
+                        subject,
+                        Action::DecideSpamReview,
+                        &Resource::SpamReviewRequest { id: 1 },
+                        &Scope::Chat { chat_id: -100 },
+                        &without,
+                    );
+                    // Monotonicity: without reviewer only live-admin
+                    // evidence allows; with the reviewer always allows.
+                    prop_assert_eq!(before.is_allow(), live == LiveAdminStatus::Admin);
+                    let reviewers = [user_id];
+                    let with_reviewer = PolicyFacts {
+                        reviewer_ids: &reviewers,
+                        ..without
+                    };
+                    let after = decide(
+                        subject,
+                        Action::DecideSpamReview,
+                        &Resource::SpamReviewRequest { id: 1 },
+                        &Scope::Chat { chat_id: -100 },
+                        &with_reviewer,
+                    );
+                    prop_assert_eq!(after, PolicyDecision::Allow);
+                    Ok(())
+                },
+            )
+            .expect("reviewer monotonicity property");
+    }
+
+    #[test]
+    fn property_non_user_subjects_and_invalid_ids_always_deny() {
+        use proptest::{
+            prelude::*,
+            test_runner::{Config, RngSeed, TestRunner},
+        };
+
+        let seed = std::env::var("NEDOBOT_PROPTEST_SEED")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("NEDOBOT_PROPTEST_SEED must be an unsigned integer")
+            })
+            .unwrap_or(0x01_02_03_04_05_06_07_08);
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let actions = [
+            Action::DecideSpamReview,
+            Action::DecideReport,
+            Action::RecordNotSpam,
+            Action::ManualModerate {
+                requires_restrict_right: true,
+            },
+            Action::ManualModerate {
+                requires_restrict_right: false,
+            },
+            Action::PrivateGatewayAccess,
+            Action::AskChatGateway,
+            Action::AskCommand,
+            Action::ForgetMemory,
+            Action::WriteNote,
+        ];
+        runner
+            .run(
+                &(
+                    prop_oneof![
+                        Just(AuthenticatedSubject::Missing),
+                        (any::<i64>()).prop_map(|chat_id| {
+                            AuthenticatedSubject::TelegramAnonymousChat { chat_id }
+                        }),
+                        (i64::MIN..=0).prop_map(|user_id| {
+                            AuthenticatedSubject::TelegramUser {
+                                user_id,
+                                is_bot: false,
+                            }
+                        }),
+                        (i64::MIN..=0).prop_map(|user_id| {
+                            AuthenticatedSubject::TelegramUser {
+                                user_id,
+                                is_bot: true,
+                            }
+                        }),
+                        (i64::MIN..=0)
+                            .prop_map(|user_id| { AuthenticatedSubject::BotSelf { user_id } }),
+                    ],
+                    any::<bool>(),
+                    any::<bool>(),
+                    any::<bool>(),
+                    any::<bool>(),
+                    any::<bool>(),
+                    any::<bool>(),
+                    proptest::collection::vec(1_i64..=i64::MAX, 0..4),
+                ),
+                |(
+                    subject,
+                    privileged,
+                    actor_restrict,
+                    bot_restrict,
+                    enabled,
+                    chat_allowed,
+                    allow_admins,
+                    private_ids,
+                )| {
+                    let facts = PolicyFacts {
+                        owner_id: Some(1),
+                        reviewer_ids: &[1],
+                        live_admin: LiveAdminStatus::Admin,
+                        actor_privileged: privileged,
+                        actor_can_restrict: actor_restrict,
+                        bot_can_restrict: bot_restrict,
+                        ask: AskFacts {
+                            enabled,
+                            chat_allowed,
+                            is_private: true,
+                            private_gateway_enabled: true,
+                            default_chat_resolves: true,
+                            private_user_ids: &private_ids,
+                            allow_chat_admins: allow_admins,
+                        },
+                    };
+                    for action in actions {
+                        let decision = decide(
+                            subject,
+                            action,
+                            &Resource::AskConversation { chat_id: -100 },
+                            &Scope::Chat { chat_id: -100 },
+                            &facts,
+                        );
+                        prop_assert!(!decision.is_allow(), "{action:?} must deny for {subject:?}");
+                    }
+                    Ok(())
+                },
+            )
+            .expect("fail-closed property");
     }
 
     #[test]
