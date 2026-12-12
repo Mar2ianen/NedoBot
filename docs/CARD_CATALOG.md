@@ -46,7 +46,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 | Репорт админу (`/report`) | typed Rich `reports/render.rs::render_report`, HTML fallback, plain; кнопки `:render_report_keyboard`; edit после решения в `callbacks.rs` | **typed `InputRichMessage` blocks**, HTML, plain; inline-кнопки | **golden**: `reports/fixtures/report.{html,rich.json}.golden.txt` + escaping-вариант `report_escaping.{html,rich.json}.golden.txt` (HTML + Rich JSON) | Обрезки Rich/HTML разные. |
 | Spam review | typed `SpamReview` DTO (`spam_review.rs`: профиль отдельным запросом, текст — чистая сборка), HTML→plain, клавиатура | HTML/plain; inline «Верно: спамер»/«Неверно: не спамер» | contains | Соответствует образцу (DTO профиля и чистая сборка текста) |
 | Risk captcha | `risk_captcha.rs` текст/клавиатура/outcome-тексты | plain + ephemeral, inline-цифры | contains | Соответствует образцу §8, кроме варианта `(false, RestrictedMember)` → «бот удалит вас из чата» (не задокументирован в CARD_STYLE §8). `keyboard()` режет массив без проверки длины (<2 опций = паника; генератор всегда даёт 4). |
-| Ручная модерация (`/mute`…`/channelops`) | `telegram/manual_moderation.rs` outcomes/warnings/modlog | HTML-экранированный plain, ephemeral-aware | contains (парсинг/исходы) | **D15**: цель везде — сырой числовой ID вместо кликабельного имени (§4). **D16**: `format_action` печатает raw action/status/actor (§3). Часть ошибок — `error.to_string()` пользователю. Третья реализация подписи меры (stats ×2 + эта). |
+| Ручная модерация (`/mute`…`/channelops`) | `telegram/manual_moderation.rs` outcomes/warnings/modlog | сегменты HTML/plain (structured outcomes), ephemeral-aware | contains (парсинг/исходы) | Часть ошибок — `error.to_string()` пользователю. |
 | Callback-ответы | `telegram/callbacks.rs`, `/notspam` notice | toast text | classifier-тесты | Единые строки отказов разбросаны литералами по трём местам; после #207 выборы текстов централизованы через policy decision, тексты — нет. |
 
 ### Остальные команды и события
@@ -77,8 +77,8 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 
 1. ~~**D1**: вынести метрики stats из renderer в DTO~~ — сделано (`derived_metrics()` в модели).
 2. ~~D17~~ — сделано (человекочитаемые статусы в `/memory`).
-3. **D15/D16**: кликабельное имя цели и человеческие подписи в ручной модерации (один helper вместо трёх).
-4. **D6**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); остался ручной формат в plain-text log-строках ручной модерации (`manual_moderation.rs` format_action; результат батча хранится как plain text и переигрывается — нужен structured-outcome срез вместе с D15); в `/channelops` дата уже native tg-time. (D11 compact_json — сделано.)
+3. ~~**D15/D16**~~ — сделано (сегментные исходы: plain в storage, кликабельный Person в HTML; человекочитаемые подписи action/status).
+4. **D6**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); в `/channelops` и `format_action` даты уже native tg-time (Segment::Time); остались ручные UTC-суффиксы в `action_label` исходов mute/ban — отдельный малый срез. (D11 compact_json — сделано.)
 5. ~~Golden-фикстуры: userstats (Rich+HTML, вариант unknown_restriction), stats_day (фиксированный `TimeContext`), report escaping-вариант (`<>&"` в причине/цитате/bio), topword~~ — сделано.
 6. Один `Section`-путь для Rich user_stats/top_* (сейчас голые таблицы мимо `document.rs`).
 
