@@ -81,57 +81,7 @@ pub struct ParsedCommand {
     pub limit: i64,
 }
 
-/// How the numeric target was selected. Only `Username` carries a live
-/// ownership obligation before any Telegram effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetResolutionSource {
-    Username,
-    UserId,
-    Reply,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchTarget {
-    pub user_id: i64,
-    pub resolution_source: TargetResolutionSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_username: Option<String>,
-}
-
-impl BatchTarget {
-    pub fn reply(user_id: i64) -> Self {
-        Self {
-            user_id,
-            resolution_source: TargetResolutionSource::Reply,
-            requested_username: None,
-        }
-    }
-
-    pub fn numeric(user_id: i64) -> Self {
-        Self {
-            user_id,
-            resolution_source: TargetResolutionSource::UserId,
-            requested_username: None,
-        }
-    }
-
-    pub fn username(user_id: i64, requested_username: String) -> Self {
-        Self {
-            user_id,
-            resolution_source: TargetResolutionSource::Username,
-            requested_username: Some(requested_username),
-        }
-    }
-
-    /// Returns the normalized username only for targets whose command text was
-    /// an `@username`; the recipient must re-confirm it against the live API.
-    pub fn requested_username(&self) -> Option<&str> {
-        (self.resolution_source == TargetResolutionSource::Username)
-            .then_some(self.requested_username.as_deref())
-            .flatten()
-    }
-}
+pub use teloxide_moderation::{BatchTarget, TargetResolutionSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BatchRequestSnapshot {

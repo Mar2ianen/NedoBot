@@ -27,7 +27,7 @@ impl ModerationStore for PgModerationStore {
     async fn prepare_batch(
         &self,
         preparations: &[teloxide_moderation::Preparation],
-    ) -> anyhow::Result<Vec<Option<teloxide_moderation::PreparedAction>>> {
+    ) -> Result<Vec<Option<teloxide_moderation::PreparedAction>>, teloxide_moderation::Error> {
         let mapped = preparations
             .iter()
             .map(|preparation| ActionPreparation {
@@ -41,7 +41,9 @@ impl ModerationStore for PgModerationStore {
                 automatic: preparation.automatic,
             })
             .collect::<Vec<_>>();
-        let prepared = repo::prepare_actions_batch(&self.pool, &mapped).await?;
+        let prepared = repo::prepare_actions_batch(&self.pool, &mapped)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))?;
         Ok(prepared
             .into_iter()
             .map(|prepared| {
@@ -54,12 +56,16 @@ impl ModerationStore for PgModerationStore {
             .collect())
     }
 
-    async fn start_prepared(&self, action_id: i64) -> anyhow::Result<bool> {
-        repo::start_prepared_action(&self.pool, action_id).await
+    async fn start_prepared(&self, action_id: i64) -> Result<bool, teloxide_moderation::Error> {
+        repo::start_prepared_action(&self.pool, action_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
     }
 
-    async fn mark_succeeded(&self, action_id: i64) -> anyhow::Result<()> {
-        repo::mark_action_succeeded(&self.pool, action_id).await
+    async fn mark_succeeded(&self, action_id: i64) -> Result<(), teloxide_moderation::Error> {
+        repo::mark_action_succeeded(&self.pool, action_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
     }
 
     async fn mark_failed(
@@ -67,9 +73,11 @@ impl ModerationStore for PgModerationStore {
         action_id: i64,
         outcome: EffectOutcome,
         details: &'static str,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), teloxide_moderation::Error> {
         let unknown = outcome == EffectOutcome::Unknown;
-        repo::mark_action_failed(&self.pool, action_id, unknown, details).await
+        repo::mark_action_failed(&self.pool, action_id, unknown, details)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
     }
 }
 
@@ -107,4 +115,5 @@ where
         kind,
     )
     .await
+    .map_err(anyhow::Error::from)
 }
