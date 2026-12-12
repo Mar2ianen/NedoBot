@@ -308,3 +308,59 @@ recheck'ами challenge-машины, а не `EffectOutcome`.
 executor prepare/start/finish с lock внутри prepare. До тех пор
 tx-held lock остаётся осознанным исключением, задокументированным
 здесь, а не недоделкой.
+
+## Фаза 3: sender-chat в общий ledger — план миграции, отсрочка до мерджа стека (2026-12-12)
+
+Зафиксировано осознанное решение: полная унификация журналов не делается
+поверх несмерженного стека #204–#244. Основания:
+
+- Миграция схемы поверх 40 открытых PR создаст конфликтную точку для
+  всего стека при мерже; production-миграции в любом случае применяются
+  отдельным решением maintainer'а после мерджа.
+- Текущий протокол уже даёт ключевой инвариант фазы 3 де-факто: общий
+  tx-lock `manual-command:{chat}:{message}` (`sender_chat::lock_command`)
+  + взаимные проверки batches/sender-таблицы исключают двойной резерв
+  одной команды в два журнала и параллельные противоположные операции
+  одной цели (per-target advisory lock). Не хватает только «by
+  construction» (один журнал), а не безопасности.
+
+### Конкретный план миграции (когда стек смержен)
+
+1. **Схема (additive):** `target_kind text not null default 'user'
+   check (target_kind in ('user','sender_chat'))` в
+   `manual_moderation_actions`, `manual_moderation_operations`,
+   `manual_moderation_events`; расширить check `actions.action` до
+   `('mute','ban','warn','auto_mute','unban')`; перестроить уникальные
+   индексы (`one_inflight_action`, `one_applied_restriction`,
+   `one_inflight_operation`) с ключом `(chat_id, target_kind,
+   target_user_id)`.
+2. **Backfill:** для каждой строки `manual_sender_chat_operations`
+   создать batch (command = action, source_message_id из команды —
+   уникальность `(chat, source_message_id)` уже гарантирована от
+   пользовательских батчей текущим reserve-протоколом), action
+   (`target_user_id = sender_chat_id`, `target_kind='sender_chat'`,
+   статус: started→processing, unknown→unknown, succeeded→applied,
+   failed→failed (operation: started→processing); reconciliation-поля переносятся в operation
+   `details`/отдельные колонки — минимум: сохранить `reconciled_*` в
+   новой таблице-архиве, не удалять старую таблицу в этой миграции),
+   operation (`kind='apply'`, статус succeeded/failed/unknown).
+   Unban без предшествующего ban-действия — action-строка самого
+   unban (не revoke), поэтому FK `operations.action_id` проблем не
+   создаёт.
+   При unban предшествующая applied-ban строка обязана перейти в
+   `revoked` (через `supersedes_action_id`), иначе она останется в
+   предикате `one_applied_restriction` и заблокирует повторный ban.
+3. **Код:** `sender_chat::reserve/finish/reconcile/pending` переписать
+   поверх actions+operations (адаптер `execute()` в
+   `telegram/manual_sender_chat.rs` API не меняет); `/modlog`, undo,
+   latest_batch, active-restriction и warnings-запросы обязаны
+   фильтровать `target_kind='user'` (аудит всех запросов к actions);
+   `command_exists` становится проверкой batches.
+4. **Acceptance:** PG-тесты reserve/finish/reconcile/pending на новом
+   журнале (включая гонку edited-update между user/sender целью),
+   `/channelops` поверх общего store, старый журнал read-only архив,
+   удаление старой таблицы — отдельной миграцией после стабилизации.
+
+Условия пересмотра: мерж стека в main и окно на additive-миграцию.
+До тех пор sender-chat остаётся на своём журнале с тем же протоколом
+lock'ов, что и общий ledger.
