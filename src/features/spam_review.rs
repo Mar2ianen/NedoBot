@@ -271,9 +271,13 @@ async fn review_from_row(
         .filter(|value| is_valid_telegram_username(value))
         .map(|value| html::link(format!("@{value}"), format!("https://t.me/{value}")).into_string())
         .unwrap_or_else(|| "без username".into());
-    let text = format!(
-        "<b>Проверка нового участника</b>\n\n{}\n{} · {} · риск: <b>{}</b>\n\n<b>Сигналы:</b>\n{}",
-        profile_link, username, id_link, score, reasons
+    let text = review_card_text(
+        &profile_link,
+        &username,
+        &id_link,
+        score,
+        stored_review_threshold,
+        &reasons,
     );
     Ok(SpamReview {
         id,
@@ -288,6 +292,23 @@ async fn review_from_row(
         risk_signals: signals,
         text,
     })
+}
+
+/// Текст карточки ревью: риск — оценка по шкале 0..100 рядом с порогом
+/// ревью (D13, CARD_STYLE §3: оценку не выдавать за доказанную метку).
+fn review_card_text(
+    profile_link: &str,
+    username: &str,
+    id_link: &str,
+    score: i32,
+    review_threshold: i32,
+    reasons: &str,
+) -> String {
+    format!(
+        "<b>Проверка нового участника</b>\n\n{profile_link}
+{username} · {id_link} · риск: <b>{score}/100</b> · порог ревью: {review_threshold}
+\n<b>Сигналы:</b>\n{reasons}"
+    )
 }
 
 async fn mark_review_payload_build_failed(
@@ -1408,5 +1429,16 @@ mod tests {
             human_label("offtopic_external_promo_funnel"),
             "оффтопная реклама стороннего сервиса или бота"
         );
+    }
+
+    #[test]
+    fn review_card_text_shows_risk_scale_and_threshold() {
+        let text = review_card_text("NAME", "@user", "id=1", 78, 70, "причины");
+        assert!(
+            text.contains("риск: <b>78/100</b> · порог ревью: 70"),
+            "{text}"
+        );
+        assert!(text.contains("Проверка нового участника"), "{text}");
+        assert!(text.contains("причины"), "{text}");
     }
 }
