@@ -67,7 +67,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 
 ## Что уже приближается к Metric/Person/Status/Evidence/Section/Action
 
-- **Section/Kv** — `stats/document.rs` (только stats; Rich user_stats/top_* собирают голые таблицы мимо него).
+- **Section/Kv** — `stats/document.rs` (только stats; только top_* собирают многоколоночные таблицы мимо него (user_stats — через Section)).
 - **Person** — `UserPresentation` + `display_name()` в stats; дубли в reports (`display_name*`), spam_review (SQL coalesce), manual moderation (сырой ID). Четыре реализации «имя пользователя».
 - **Metric** — типа нет; значения `i64/f64/String`, проценты считаются в renderer (D1).
 - **Status/Evidence** — строки (`UserModerationSummary`, humanize-словари reports/spam_review), не typed evidence-блоки.
@@ -80,7 +80,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 3. ~~**D15/D16**~~ — сделано (сегментные исходы: plain в storage, кликабельный Person в HTML; человекочитаемые подписи action/status).
 4. **D6**: даты через fork time API — сделано для stats (userstats expiry) и reports (typed rich + HTML tg-time + fallback в сводках); даты в `/channelops`, `format_action` и исходах mute/ban уже native tg-time (Segment::Time); ручных форматов дат на ручных поверхностях не осталось (остался `%d.%m` в подписи retention-дней stats — отдельная поверхность). (D11 compact_json — сделано.)
 5. ~~Golden-фикстуры: userstats (Rich+HTML, вариант unknown_restriction), stats_day (фиксированный `TimeContext`), report escaping-вариант (`<>&"` в причине/цитате/bio), topword~~ — сделано.
-6. Один `Section`-путь для Rich user_stats/top_* (сейчас голые таблицы мимо `document.rs`).
+6. ~~Один `Section`-путь для Rich user_stats~~ — сделано (user_stats через `document::Section`, golden неизменны); top_* остаются многоколоночными таблицами через общие `table()`/`table_no_header()` — `Kv`-Section по построению двухколоночна и для них не подходит.
 
 Golden-механика: фикстуры лежат рядом с renderer
 (`src/features/<feature>/fixtures/*.golden.txt`), тест сравнивает
