@@ -813,4 +813,186 @@ mod tests {
             assert!(!rich.contains("никогда не вступал") && !html.contains("никогда не вступал"));
         }
     }
+
+    fn golden_check(name: &str, actual: &str, fixture: &str) {
+        if std::env::var_os("GOLDEN_DUMP").is_some() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/features/stats/fixtures")
+                .join(name);
+            std::fs::write(&path, actual).expect("write golden fixture");
+            return;
+        }
+        assert_eq!(
+            actual, fixture,
+            "{name} drifted from golden; regenerate consciously via GOLDEN_DUMP=1 cargo test -- golden (then review the fixture diff)"
+        );
+    }
+
+    fn golden_user_stats() -> UserStatsReportData {
+        UserStatsReportData {
+            membership_context: crate::db::membership::MembershipContext::CurrentMember,
+            user: UserPresentation {
+                user_id: 7,
+                display_name: "Артём".to_string(),
+                is_bot: false,
+                status: None,
+                is_admin: false,
+                is_present: Some(true),
+            },
+            username: None,
+            bio: Some("<bio&>".into()),
+            avatar_url: Some("https://example.com/avatar.png".to_string()),
+            profile_photo_file_id: None,
+            profile_photo_file_unique_id: None,
+            observed_at: Some("2026-11-24 12:34".into()),
+            moderation: UserModerationSummary {
+                active_restriction: Some("mute".to_string()),
+                restriction_expires_at: chrono::DateTime::from_timestamp(1_765_401_600, 0),
+                active_warnings: 2,
+                unknown_restriction: false,
+            },
+            written_tag: Some("<tag&>".into()),
+            first_seen_at: "сегодня".to_string(),
+            last_seen_at: "сегодня".to_string(),
+            first_message_id: "1".to_string(),
+            last_message_id: "1".to_string(),
+            first_seen_days_ago: Some(0),
+            last_seen_days_ago: Some(0),
+            activity: UserActivity {
+                messages: 1240,
+                replies: 100,
+                links: 10,
+                media: 20,
+                voices: 3,
+                reactions_received: 318,
+            },
+            activity_extras: UserActivityExtras {
+                active_days: 45,
+                reactions_given: 96,
+                post_comments: 12,
+                replies_to_bot: 4,
+            },
+            top_words: vec![("<word&>".into(), 17)],
+        }
+    }
+
+    #[test]
+    fn userstats_matches_golden_fixtures() {
+        let data = golden_user_stats();
+        let strings = StatsStrings::russian();
+        golden_check(
+            "userstats.rich.golden.txt",
+            &user_stats(Some(&data), None, -1001, &strings),
+            include_str!("fixtures/userstats.rich.golden.txt"),
+        );
+        golden_check(
+            "userstats.html.golden.txt",
+            &crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings),
+            include_str!("fixtures/userstats.html.golden.txt"),
+        );
+
+        // D5 pin (documented divergence, not blessed as correct): Rich
+        // prefers the t.me username link, HTML always uses tg://user?id=.
+        let mut named = golden_user_stats();
+        named.username = Some("artem".to_string());
+        let rich_named = user_stats(Some(&named), None, -1001, &strings);
+        let html_named =
+            crate::features::stats::render_html::user_stats(Some(&named), None, -1001, &strings);
+        assert!(rich_named.contains("https://t.me/artem"), "{rich_named}");
+        assert!(html_named.contains("tg://user?id=7"), "{html_named}");
+        assert!(!html_named.contains("https://t.me/artem"), "{html_named}");
+
+        // Unknown restriction renders the explicit unknown-measure text
+        // in both dialects (never "no restrictions").
+        let mut unknown = golden_user_stats();
+        unknown.moderation.unknown_restriction = true;
+        unknown.moderation.active_restriction = None;
+        for rendered in [
+            user_stats(Some(&unknown), None, -1001, &strings),
+            crate::features::stats::render_html::user_stats(Some(&unknown), None, -1001, &strings),
+        ] {
+            assert!(rendered.contains(strings.unknown_measure), "{rendered}");
+        }
+    }
+    fn user_stats_chat(
+        data: &ChatStatsReportData,
+        strings: &StatsStrings,
+        time: &teloxide::utils::time::TimeContext,
+    ) -> String {
+        chat_stats(data, -1001, time, strings)
+    }
+
+    fn golden_chat_stats() -> ChatStatsReportData {
+        ChatStatsReportData {
+            period: crate::features::stats::types::StatsPeriod::Day,
+            summary: crate::features::stats::types::ChatStatsSummary {
+                start_at: chrono::DateTime::from_timestamp(1_765_401_600, 0).unwrap(),
+                messages: 1240,
+                active_users: 40,
+                replies: 310,
+                links: 25,
+                media: 60,
+                channel_posts: 3,
+                bot_comments: 5,
+                replies_to_bot: 4,
+                reaction_additions: 318,
+                messages_with_reaction_count_update: 90,
+                bot_comment_reactions: 12,
+                joins: 7,
+                leaves: 1,
+            },
+            attraction: crate::features::stats::types::AttractionMetrics {
+                messages_5m: "2".to_string(),
+                messages_30m: "9".to_string(),
+                messages_24h: "180".to_string(),
+                users_30m: "4".to_string(),
+            },
+            top_users: Vec::new(),
+            bot_comments: Vec::new(),
+            reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts {
+                positive: 120,
+                negative: 10,
+                undefined: 5,
+                unknown: 2,
+            },
+            daily_active: vec![
+                crate::features::stats::types::DailyActive {
+                    day: chrono::NaiveDate::from_ymd_opt(2025, 12, 10).unwrap(),
+                    users: 35,
+                },
+                crate::features::stats::types::DailyActive {
+                    day: chrono::NaiveDate::from_ymd_opt(2025, 12, 11).unwrap(),
+                    users: 40,
+                },
+            ],
+            daily_activity_summary: Some(crate::features::stats::types::DailyActivitySummary {
+                average_users: 37.5,
+                max_users: 40,
+            }),
+            retention: crate::features::stats::types::RetentionSummary {
+                d1: Some(0.42),
+                d7: Some(0.21),
+                d30: None,
+            },
+            member_count: Some(200),
+        }
+    }
+
+    #[test]
+    fn stats_day_matches_golden_fixtures() {
+        let data = golden_chat_stats();
+        let strings = StatsStrings::russian();
+        let time = teloxide::utils::time::TimeContext::from_name("Europe/Moscow")
+            .expect("test time zone must be valid");
+        golden_check(
+            "stats_day.rich.golden.txt",
+            &user_stats_chat(&data, &strings, &time),
+            include_str!("fixtures/stats_day.rich.golden.txt"),
+        );
+        golden_check(
+            "stats_day.html.golden.txt",
+            &crate::features::stats::render_html::chat_stats(&data, &time, &strings),
+            include_str!("fixtures/stats_day.html.golden.txt"),
+        );
+    }
 }
