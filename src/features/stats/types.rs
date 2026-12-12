@@ -94,6 +94,43 @@ pub struct ChatStatsReportData {
     pub member_count: Option<i64>,
 }
 
+/// Business metrics derived once on the data model. Renderers only
+/// format these values; the formulas live here (and only here) so HTML
+/// and Rich can never disagree on the numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChatDerivedMetrics {
+    /// Messages per active user; `None` when there are no active users.
+    pub per_active: Option<f64>,
+    pub reply_share: Option<f64>,
+    /// Active users over live member count; `None` without a positive count.
+    pub engagement_rate: Option<f64>,
+    pub sentiment_positivity: Option<f64>,
+}
+
+impl ChatStatsReportData {
+    pub fn derived_metrics(&self) -> ChatDerivedMetrics {
+        let summary = &self.summary;
+        ChatDerivedMetrics {
+            per_active: (summary.active_users != 0)
+                .then(|| summary.messages as f64 / summary.active_users as f64),
+            reply_share: teloxide_statistics::engagement::reply_share(
+                summary.replies.max(0) as u64,
+                summary.messages.max(0) as u64,
+            ),
+            engagement_rate: self
+                .member_count
+                .filter(|&total| total > 0)
+                .and_then(|total| {
+                    teloxide_statistics::engagement::engagement_rate(
+                        summary.active_users.max(0) as u64,
+                        total as u64,
+                    )
+                }),
+            sentiment_positivity: self.reaction_sentiment.positivity(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DailyActive {
     /// Moscow reporting date with the 05:00 boundary; zero-activity days are present.
@@ -364,6 +401,88 @@ mod tests {
             display_name(Some("Chechulinm"), Some("Михаил"), Some("Чечулин"), 42),
             "Михаил Чечулин"
         );
+    }
+
+    fn report_data(
+        messages: i64,
+        active_users: i64,
+        replies: i64,
+        member_count: Option<i64>,
+    ) -> ChatStatsReportData {
+        ChatStatsReportData {
+            period: StatsPeriod::Day,
+            summary: ChatStatsSummary {
+                start_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                messages,
+                active_users,
+                replies,
+                links: 0,
+                media: 0,
+                channel_posts: 0,
+                bot_comments: 0,
+                replies_to_bot: 0,
+                reaction_additions: 0,
+                messages_with_reaction_count_update: 0,
+                bot_comment_reactions: 0,
+                joins: 0,
+                leaves: 0,
+            },
+            attraction: AttractionMetrics {
+                messages_5m: String::new(),
+                messages_30m: String::new(),
+                messages_24h: String::new(),
+                users_30m: String::new(),
+            },
+            top_users: Vec::new(),
+            bot_comments: Vec::new(),
+            reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts {
+                positive: 3,
+                negative: 1,
+                undefined: 0,
+                unknown: 0,
+            },
+            daily_active: Vec::new(),
+            daily_activity_summary: None,
+            retention: RetentionSummary {
+                d1: None,
+                d7: None,
+                d30: None,
+            },
+            member_count,
+        }
+    }
+
+    #[test]
+    fn derived_metrics_match_the_legacy_renderer_formulas() {
+        let derived = report_data(100, 40, 25, Some(200)).derived_metrics();
+        assert_eq!(derived.per_active, Some(2.5));
+        assert_eq!(derived.reply_share, Some(0.25));
+        assert_eq!(derived.engagement_rate, Some(0.2));
+        assert_eq!(derived.sentiment_positivity, Some(0.75));
+
+        // Zero active users: per-active is unavailable, not a division.
+        let derived = report_data(100, 0, 25, Some(200)).derived_metrics();
+        assert_eq!(derived.per_active, None);
+        assert_eq!(derived.engagement_rate, Some(0.0));
+
+        // Missing/zero member count: engagement unavailable (dash), not 0%.
+        assert_eq!(
+            report_data(100, 40, 25, None)
+                .derived_metrics()
+                .engagement_rate,
+            None
+        );
+        assert_eq!(
+            report_data(100, 40, 25, Some(0))
+                .derived_metrics()
+                .engagement_rate,
+            None
+        );
+
+        // Negative counters clamp to zero before the engagement crate call.
+        let derived = report_data(-5, 40, -1, Some(200)).derived_metrics();
+        assert_eq!(derived.per_active, Some(-0.125));
+        assert_eq!(derived.reply_share, None);
     }
 
     #[test]

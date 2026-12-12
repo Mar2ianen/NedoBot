@@ -13,7 +13,11 @@ use teloxide::utils::time::{DateTimeFormat, DateTimeToken, TimeContext};
 
 use teloxide_statistics::sentiment::SentimentCounts;
 
-fn rich_sentiment_value(counts: &SentimentCounts, strings: &StatsStrings) -> String {
+fn rich_sentiment_value(
+    counts: &SentimentCounts,
+    positivity: Option<f64>,
+    strings: &StatsStrings,
+) -> String {
     let mut value = format!(
         "👍 {} / 👎 {} / 🤔 {}",
         counts.positive, counts.negative, counts.undefined,
@@ -21,7 +25,7 @@ fn rich_sentiment_value(counts: &SentimentCounts, strings: &StatsStrings) -> Str
     if counts.unknown > 0 {
         value.push_str(&format!(" / ? {}", counts.unknown));
     }
-    if let Some(positivity) = counts.positivity() {
+    if let Some(positivity) = positivity {
         value.push_str(&format!(
             " ({} {:.0}%)",
             strings.sentiment_positive,
@@ -38,6 +42,7 @@ pub fn chat_stats(
     strings: &StatsStrings,
 ) -> String {
     let summary = &data.summary;
+    let derived = data.derived_metrics();
     let period_start = DateTimeToken::instant_in_unix(
         time,
         summary.start_at.timestamp(),
@@ -86,7 +91,11 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.sentiment_mood,
-                value: rich_sentiment_value(&data.reaction_sentiment, strings),
+                value: rich_sentiment_value(
+                    &data.reaction_sentiment,
+                    derived.sentiment_positivity,
+                    strings,
+                ),
             },
             crate::features::stats::document::Kv {
                 label: strings.reaction_additions,
@@ -106,19 +115,14 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.per_active,
-                value: match (summary.messages, summary.active_users) {
-                    (_, 0) => strings.not_available.to_string(),
-                    (messages, active) => {
-                        format!("{:.1}", messages as f64 / active as f64)
-                    }
+                value: match derived.per_active {
+                    Some(value) => format!("{value:.1}"),
+                    None => strings.not_available.to_string(),
                 },
             },
             crate::features::stats::document::Kv {
                 label: strings.reply_share,
-                value: match teloxide_statistics::engagement::reply_share(
-                    summary.replies.max(0) as u64,
-                    summary.messages.max(0) as u64,
-                ) {
+                value: match derived.reply_share {
                     Some(share) => format!("{:.0}%", share * 100.0),
                     None => strings.not_available.to_string(),
                 },
@@ -155,16 +159,8 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.engagement,
-                value: match data.member_count.filter(|&total| total > 0) {
-                    Some(total) => {
-                        match teloxide_statistics::engagement::engagement_rate(
-                            summary.active_users.max(0) as u64,
-                            total as u64,
-                        ) {
-                            Some(rate) => format!("{:.1}%", rate * 100.0),
-                            None => strings.not_available.to_string(),
-                        }
-                    }
+                value: match derived.engagement_rate {
+                    Some(rate) => format!("{:.1}%", rate * 100.0),
                     None => strings.not_available.to_string(),
                 },
             },

@@ -15,7 +15,11 @@ fn bold_num(value: i64) -> String {
     format!("<b>{value}</b>")
 }
 
-fn sentiment_value(counts: &SentimentCounts, strings: &StatsStrings) -> String {
+fn sentiment_value(
+    counts: &SentimentCounts,
+    positivity: Option<f64>,
+    strings: &StatsStrings,
+) -> String {
     let mut value = format!(
         "👍 {}, 👎 {}, 🤔 {}",
         bold_num(counts.positive as i64),
@@ -29,7 +33,7 @@ fn sentiment_value(counts: &SentimentCounts, strings: &StatsStrings) -> String {
             bold_num(counts.unknown as i64)
         ));
     }
-    if let Some(positivity) = counts.positivity() {
+    if let Some(positivity) = positivity {
         value.push_str(&format!(
             ", {} <b>{:.0}%</b>",
             strings.sentiment_positive,
@@ -39,18 +43,15 @@ fn sentiment_value(counts: &SentimentCounts, strings: &StatsStrings) -> String {
     value
 }
 
-fn per_active_value(messages: i64, active_users: i64, strings: &StatsStrings) -> String {
-    match (messages, active_users) {
-        (_, 0) => strings.not_available.to_string(),
-        (messages, active) => format!("<b>{:.1}</b>", messages as f64 / active as f64),
+fn per_active_value(per_active: Option<f64>, strings: &StatsStrings) -> String {
+    match per_active {
+        Some(value) => format!("<b>{value:.1}</b>"),
+        None => strings.not_available.to_string(),
     }
 }
 
-fn reply_share_value(replies: i64, messages: i64, strings: &StatsStrings) -> String {
-    match teloxide_statistics::engagement::reply_share(
-        replies.max(0) as u64,
-        messages.max(0) as u64,
-    ) {
+fn reply_share_value(reply_share: Option<f64>, strings: &StatsStrings) -> String {
+    match reply_share {
         Some(share) => format!("<b>{:.0}%</b>", share * 100.0),
         None => strings.not_available.to_string(),
     }
@@ -97,19 +98,9 @@ fn retention_value(
     )
 }
 
-fn engagement_value(
-    active_users: i64,
-    member_count: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    match member_count.filter(|&total| total > 0) {
-        Some(total) => match teloxide_statistics::engagement::engagement_rate(
-            active_users.max(0) as u64,
-            total as u64,
-        ) {
-            Some(rate) => format!("<b>{:.1}%</b>", rate * 100.0),
-            None => strings.not_available.to_string(),
-        },
+fn engagement_value(engagement_rate: Option<f64>, strings: &StatsStrings) -> String {
+    match engagement_rate {
+        Some(rate) => format!("<b>{:.1}%</b>", rate * 100.0),
         None => strings.not_available.to_string(),
     }
 }
@@ -120,6 +111,7 @@ pub fn chat_stats(
     strings: &StatsStrings,
 ) -> String {
     let summary = &data.summary;
+    let derived = data.derived_metrics();
     let attraction = &data.attraction;
     let period_start = DateTimeToken::instant_in_unix(
         time,
@@ -194,15 +186,19 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.sentiment_mood,
-                value: sentiment_value(&data.reaction_sentiment, strings),
+                value: sentiment_value(
+                    &data.reaction_sentiment,
+                    derived.sentiment_positivity,
+                    strings,
+                ),
             },
             Kv {
                 label: strings.per_active,
-                value: per_active_value(summary.messages, summary.active_users, strings),
+                value: per_active_value(derived.per_active, strings),
             },
             Kv {
                 label: strings.reply_share,
-                value: reply_share_value(summary.replies, summary.messages, strings),
+                value: reply_share_value(derived.reply_share, strings),
             },
             Kv {
                 label: strings.active_by_day,
@@ -214,7 +210,7 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.engagement,
-                value: engagement_value(summary.active_users, data.member_count, strings),
+                value: engagement_value(derived.engagement_rate, strings),
             },
         ],
     };
