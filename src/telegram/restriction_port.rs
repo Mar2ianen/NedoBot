@@ -10,7 +10,7 @@ use teloxide::{
     types::{ChatPermissions, UserId},
 };
 
-use crate::features::manual_moderation::{EffectOutcome, TelegramEffectPort};
+use teloxide_moderation::{EffectOutcome, TelegramEffectPort};
 
 /// Error classification lives exactly here (single point for sanctions):
 /// network/invalid-JSON transport failures are `Unknown`, everything

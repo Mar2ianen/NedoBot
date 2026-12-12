@@ -1,5 +1,11 @@
 [workspace]
-members = [".", "crates/agent-runtime", "crates/provider-access", "crates/nedobot-qr"]
+members = [
+    ".",
+    "crates/agent-runtime",
+    "crates/provider-access",
+    "crates/nedobot-qr",
+    "crates/teloxide-moderation",
+]
 
 [package]
 name = "tg_ai_bot_teloxide"
@@ -109,6 +115,7 @@ required-features = ["emoji"]
 
 [dependencies]
 agent-runtime = { path = "crates/agent-runtime" }
+teloxide-moderation = { path = "crates/teloxide-moderation" }
 nedobot-qr = { path = "crates/nedobot-qr" }
 psl = "=2.1.255"
 anyhow = "1"
