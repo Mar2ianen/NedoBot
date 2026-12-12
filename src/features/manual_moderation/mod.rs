@@ -1,7 +1,12 @@
+pub mod executor;
 mod repo;
 pub mod types;
 
 #[allow(unused_imports)]
+pub use executor::{
+    EffectOutcome, ModerationStore, PgModerationStore, TargetOutcome, TelegramEffectPort,
+    execute_restriction_batch,
+};
 pub use repo::{
     ActionPreparation, ActionRecord, BatchClaim, BatchCreation, PreparedAction,
     PreparedRestrictionRevoke, UndoClaim, WarningResult, WarningSelection, actions_in_batch,

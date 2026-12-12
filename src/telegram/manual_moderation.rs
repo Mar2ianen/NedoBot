@@ -861,102 +861,70 @@ async fn apply_batch_restriction(
         .collect::<Vec<_>>();
     // Reserve and validate every target in one transaction before making the
     // first Telegram call, so a later DB conflict cannot produce a partial batch.
-    let prepared = manual_moderation::prepare_actions_batch(pool, &preparations).await?;
-    let mut outcomes = Vec::new();
-    for (target, prepared) in targets.iter().zip(prepared) {
-        let Some(prepared) = prepared else {
-            outcomes.push(format!("{} — ограничен уже", target.user_id));
-            continue;
-        };
-        let action_id = prepared.id;
-        let expires_at = prepared.expires_at;
-        match prepared.status.as_str() {
-            "applied" => {
-                outcomes.push(format!(
-                    "{} — {} уже применено",
-                    target.user_id,
-                    action_label(action, expires_at)
-                ));
-                continue;
+    // Execution itself goes through the shared moderation executor; this
+    // adapter only formats its per-target outcomes.
+    let store = manual_moderation::PgModerationStore::new(pool.clone());
+    let telegram = TeloxideRestrictionPort { bot, chat_id };
+    // Automatic escalation is always a restrict (auto_mute), even if a
+    // future caller passes kind=Ban with automatic=true; the historical
+    // Ban+automatic combination is unreachable from current callers.
+    let sanction_kind = if action == "ban" {
+        manual_moderation::types::SanctionKind::Ban
+    } else if automatic {
+        manual_moderation::types::SanctionKind::AutoMute
+    } else {
+        manual_moderation::types::SanctionKind::Mute
+    };
+    let target_ids: Vec<i64> = targets.iter().map(|target| target.user_id).collect();
+    let executed = manual_moderation::execute_restriction_batch(
+        &store,
+        &telegram,
+        &preparations,
+        &target_ids,
+        sanction_kind,
+    )
+    .await?;
+    let outcomes: Vec<String> = executed
+        .into_iter()
+        .map(|outcome| match outcome {
+            manual_moderation::TargetOutcome::AlreadyLimited { user_id } => {
+                format!("{user_id} — ограничен уже")
             }
-            "failed" => {
-                outcomes.push(format!(
-                    "{} — предыдущее действие Telegram отклонил",
-                    target.user_id
-                ));
-                continue;
+            manual_moderation::TargetOutcome::AlreadyApplied {
+                user_id,
+                expires_at,
+            } => format!(
+                "{} — {} уже применено",
+                user_id,
+                action_label(action, expires_at)
+            ),
+            manual_moderation::TargetOutcome::PreviouslyFailed { user_id } => {
+                format!("{user_id} — предыдущее действие Telegram отклонил")
             }
-            "unknown" | "processing" => {
-                outcomes.push(format!(
-                    "{} — исход действия не подтверждён; повтор запрещён",
-                    target.user_id
-                ));
-                continue;
+            manual_moderation::TargetOutcome::Uncertain { user_id } => {
+                format!("{user_id} — исход действия не подтверждён; повтор запрещён")
             }
-            "pending" => {}
-            status => {
-                outcomes.push(format!(
-                    "{} — неподдерживаемое состояние действия {status}",
-                    target.user_id
-                ));
-                continue;
+            manual_moderation::TargetOutcome::UnsupportedStatus { user_id, status } => {
+                format!("{user_id} — неподдерживаемое состояние действия {status}")
             }
-        }
-        if !manual_moderation::start_prepared_action(pool, action_id).await? {
-            outcomes.push(format!(
-                "{} — действие уже запущено другим обработчиком",
-                target.user_id
-            ));
-            continue;
-        }
-        let request = if kind == CommandKind::Ban {
-            apply_ban(bot, chat_id, target.user_id, expires_at).await
-        } else {
-            apply_mute(bot, chat_id, target.user_id, expires_at).await
-        };
-        match request {
-            Ok(()) => match manual_moderation::mark_action_succeeded(pool, action_id).await {
-                Ok(()) => outcomes.push(format!(
-                    "{} — {}",
-                    target.user_id,
-                    action_label(action, expires_at)
-                )),
-                Err(error) => {
-                    tracing::error!(%error, target_user_id = target.user_id, "Telegram action succeeded but audit finalization failed");
-                    outcomes.push(format!(
-                        "{} — применено в Telegram, запись требует сверки",
-                        target.user_id
-                    ));
-                }
-            },
-            Err(error) => {
-                let unknown = telegram_outcome_unknown(&error);
-                if let Err(store_error) = manual_moderation::mark_action_failed(
-                    pool,
-                    action_id,
-                    unknown,
-                    if unknown {
-                        "telegram outcome uncertain"
-                    } else {
-                        "telegram rejected action"
-                    },
-                )
-                .await
-                {
-                    tracing::error!(%store_error, target_user_id = target.user_id, "failed to persist moderation outcome");
-                }
-                outcomes.push(format!(
-                    "{} — {}",
-                    target.user_id,
-                    if unknown {
-                        "результат Telegram неизвестен"
-                    } else {
-                        "Telegram отклонил действие"
-                    }
-                ));
+            manual_moderation::TargetOutcome::AlreadyRunning { user_id } => {
+                format!("{user_id} — действие уже запущено другим обработчиком")
             }
-        }
-    }
+            manual_moderation::TargetOutcome::Applied {
+                user_id,
+                expires_at,
+            } => format!("{} — {}", user_id, action_label(action, expires_at)),
+            manual_moderation::TargetOutcome::AppliedUnrecorded { user_id } => {
+                format!("{user_id} — применено в Telegram, запись требует сверки")
+            }
+            manual_moderation::TargetOutcome::Rejected { user_id } => {
+                format!("{user_id} — Telegram отклонил действие")
+            }
+            manual_moderation::TargetOutcome::Unknown { user_id } => {
+                format!("{user_id} — результат Telegram неизвестен")
+            }
+        })
+        .collect();
     Ok(outcomes.join("\n"))
 }
 
@@ -1364,6 +1332,51 @@ async fn undo_latest_batch(
     } else {
         outcomes.join("\n")
     })
+}
+
+/// Teloxide implementation of the shared executor's Telegram port.
+/// Error classification lives exactly here (single point for sanctions):
+/// network/invalid-JSON transport failures are `Unknown`, everything
+/// else (including local validation errors) is a definitive `Rejected`.
+pub(super) fn classify_telegram_error(
+    error: &teloxide::RequestError,
+) -> manual_moderation::EffectOutcome {
+    match error {
+        teloxide::RequestError::Network(_) | teloxide::RequestError::InvalidJson { .. } => {
+            manual_moderation::EffectOutcome::Unknown
+        }
+        _ => manual_moderation::EffectOutcome::Rejected,
+    }
+}
+
+struct TeloxideRestrictionPort<'a> {
+    bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+}
+
+#[async_trait::async_trait]
+impl manual_moderation::TelegramEffectPort for TeloxideRestrictionPort<'_> {
+    async fn apply_mute(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> manual_moderation::EffectOutcome {
+        apply_mute(self.bot, self.chat_id, target_user_id, expires_at)
+            .await
+            .map(|_| manual_moderation::EffectOutcome::Applied)
+            .unwrap_or_else(|error| classify_telegram_error(&error))
+    }
+
+    async fn apply_ban(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> manual_moderation::EffectOutcome {
+        apply_ban(self.bot, self.chat_id, target_user_id, expires_at)
+            .await
+            .map(|_| manual_moderation::EffectOutcome::Applied)
+            .unwrap_or_else(|error| classify_telegram_error(&error))
+    }
 }
 
 async fn apply_mute(
@@ -2475,6 +2488,33 @@ mod tests {
             WARNING_MUTE_DURATION,
             std::time::Duration::from_secs(5 * 24 * 60 * 60)
         );
+    }
+
+    #[test]
+    fn classify_telegram_error_matches_legacy_unknown_predicate() {
+        use crate::features::manual_moderation::EffectOutcome;
+
+        let io = teloxide::RequestError::Io(std::sync::Arc::new(std::io::Error::other("test")));
+        assert_eq!(classify_telegram_error(&io), EffectOutcome::Rejected);
+        assert!(!telegram_outcome_unknown(&io));
+
+        let invalid_json = teloxide::RequestError::InvalidJson {
+            source: std::sync::Arc::new(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            ),
+            raw: "{".into(),
+        };
+        assert_eq!(
+            classify_telegram_error(&invalid_json),
+            EffectOutcome::Unknown
+        );
+        assert!(telegram_outcome_unknown(&invalid_json));
+
+        let api = teloxide::RequestError::Api(teloxide::ApiError::Unknown(
+            "Bad Request: test".to_string(),
+        ));
+        assert_eq!(classify_telegram_error(&api), EffectOutcome::Rejected);
+        assert!(!telegram_outcome_unknown(&api));
     }
 
     #[test]
