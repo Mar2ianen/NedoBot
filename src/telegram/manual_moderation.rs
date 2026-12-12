@@ -1522,6 +1522,17 @@ pub(super) async fn send_reply(
     state: &AppState,
     text: &str,
 ) -> ResponseResult<()> {
+    send_reply_html(bot, msg, state, &Html::text(text).into_string()).await
+}
+
+/// Отправка уже построенного HTML (сегменты экранированы вызывающим;
+/// сырая разметка допустима только из генераторов fork time API).
+pub(super) async fn send_reply_html(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    html: &str,
+) -> ResponseResult<()> {
     let ephemeral_enabled = state
         .config
         .chat_allows(msg.chat.id.0, |chat| chat.ephemeral_command_replies);
@@ -1533,14 +1544,7 @@ pub(super) async fn send_reply(
         );
         return Ok(());
     };
-    service_messages::send_html_reply(
-        bot,
-        msg.chat.id,
-        msg.id,
-        Html::text(text).into_string(),
-        audience,
-    )
-    .await?;
+    service_messages::send_html_reply(bot, msg.chat.id, msg.id, html.to_owned(), audience).await?;
     Ok(())
 }
 

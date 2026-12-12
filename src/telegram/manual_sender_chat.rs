@@ -7,7 +7,14 @@ use crate::features::manual_moderation::{
     types::{CommandKind, ParsedCommand},
 };
 use crate::state::AppState;
-use teloxide::{adaptors::DefaultParseMode, prelude::*, types::Chat};
+use teloxide::{
+    adaptors::DefaultParseMode,
+    prelude::*,
+    types::Chat,
+    utils::time::{DateTimeFormat, DateTimeToken, TimeContext},
+};
+
+use crate::telegram::html::Html;
 
 pub(super) fn target(
     msg: &Message,
@@ -201,13 +208,16 @@ pub(super) async fn handle_reconcile(
             return Ok(());
         }
     };
-    let text = match request {
+    let (text, is_html) = match request {
         ReconcileRequest::List { page } => {
             match sender_chat::pending(&state.pool, msg.chat.id.0, page).await {
-                Ok(page) => render_pending(&page),
+                Ok(page) => (render_pending(&page, &state.render_time), true),
                 Err(error) => {
                     tracing::error!(%error, "failed to list manual channel operations");
-                    "Не удалось прочитать журнал операций с каналами.".to_string()
+                    (
+                        "Не удалось прочитать журнал операций с каналами.".to_string(),
+                        false,
+                    )
                 }
             }
         }
@@ -225,34 +235,45 @@ pub(super) async fn handle_reconcile(
         )
         .await
         {
-            Ok(outcome) => render_reconcile(operation_id, resolution, outcome),
+            Ok(outcome) => (render_reconcile(operation_id, resolution, outcome), false),
             Err(error) => {
                 tracing::error!(%error, operation_id, "failed to reconcile manual channel operation");
-                format!("Не удалось сохранить подтверждение операции #{operation_id}.")
+                (
+                    format!("Не удалось сохранить подтверждение операции #{operation_id}."),
+                    false,
+                )
             }
         },
     };
-    super::manual_moderation::send_reply(bot, msg, state, &text).await?;
+    if is_html {
+        super::manual_moderation::send_reply_html(bot, msg, state, &text).await?;
+    } else {
+        super::manual_moderation::send_reply(bot, msg, state, &text).await?;
+    }
     Ok(())
 }
 
 const MAX_REASON_PREVIEW_CHARS: usize = 80;
 
-fn render_pending(page: &PendingPage) -> String {
+fn render_pending(page: &PendingPage, time: &TimeContext) -> String {
     if page.total == 0 {
-        return "Незавершённых операций с каналами нет.".to_string();
+        return Html::text("Незавершённых операций с каналами нет.").into_string();
     }
     let total_pages = u32::try_from((page.total - 1) / PENDING_PAGE_SIZE + 1).unwrap_or(u32::MAX);
     if page.operations.is_empty() {
-        return format!(
+        return Html::text(format!(
             "На странице {} незавершённых операций нет. Всего: {}; доступны страницы 1..={total_pages}.",
             page.page, page.total
-        );
+        ))
+        .into_string();
     }
-    let mut lines = vec![format!(
-        "Незавершённые операции с каналами (страница {} из {total_pages}, всего {}):",
-        page.page, page.total
-    )];
+    let mut lines = vec![
+        Html::text(format!(
+            "Незавершённые операции с каналами (страница {} из {total_pages}, всего {}):",
+            page.page, page.total
+        ))
+        .into_string(),
+    ];
     for operation in &page.operations {
         let reason = operation
             .reason
@@ -261,16 +282,30 @@ fn render_pending(page: &PendingPage) -> String {
             .filter(|reason| !reason.is_empty())
             .map(|reason| format!(" · причина: {reason}"))
             .unwrap_or_default();
+        // D6: native tg-time from the fork time API; surrounding segments
+        // are escaped text, the token itself is fork-generated markup.
+        let created = DateTimeToken::instant_in_unix(
+            time,
+            operation.created_at.timestamp(),
+            DateTimeFormat::DateTime,
+        )
+        .expect("operation timestamp must fit into a Telegram timestamp")
+        .to_html();
         lines.push(format!(
-            "#{} {} канала {} · {} · создана {} · admin {} · команда {}{}",
-            operation.id,
-            action_label(&operation.action),
-            operation.sender_chat_id,
-            status_label(&operation.status),
-            operation.created_at.format("%d.%m.%Y %H:%M UTC"),
-            operation.actor_user_id,
-            operation.command_message_id,
-            reason
+            "{}{created}{}",
+            Html::text(format!(
+                "#{} {} канала {} · {} · создана ",
+                operation.id,
+                action_label(&operation.action),
+                operation.sender_chat_id,
+                status_label(&operation.status),
+            ))
+            .into_string(),
+            Html::text(format!(
+                " · admin {} · команда {}{}",
+                operation.actor_user_id, operation.command_message_id, reason
+            ))
+            .into_string(),
         ));
     }
     if total_pages > 1 {
@@ -282,12 +317,14 @@ fn render_pending(page: &PendingPage) -> String {
             navigation.push(format!("/channelops {} — следующая", page.page + 1));
         }
         if !navigation.is_empty() {
-            lines.push(format!("Навигация: {}.", navigation.join(", ")));
+            lines.push(Html::text(format!("Навигация: {}.", navigation.join(", "))).into_string());
         }
     }
     lines.push(
-        "Проверь ограничение в Telegram и подтверди: /channelops <id> applied|not_applied [-- примечание]."
-            .to_string(),
+        Html::text(
+            "Проверь ограничение в Telegram и подтверди: /channelops <id> applied|not_applied [-- примечание].",
+        )
+        .into_string(),
     );
     lines.join("\n")
 }
@@ -378,6 +415,11 @@ mod tests {
     use crate::features::manual_moderation::sender_chat::PendingOperation;
     use chrono::{TimeZone, Utc};
 
+    fn test_time() -> teloxide::utils::time::TimeContext {
+        teloxide::utils::time::TimeContext::from_name("Europe/Moscow")
+            .expect("test time zone must be valid")
+    }
+
     #[test]
     fn reconcile_command_lists_the_first_page_without_arguments() {
         assert_eq!(
@@ -456,27 +498,34 @@ mod tests {
         let operations = (0..PENDING_PAGE_SIZE)
             .map(|index| operation(i64::MAX - index, Some("<&>\"😀 ".repeat(100))))
             .collect();
-        let text = render_pending(&PendingPage {
-            operations,
-            total: PENDING_PAGE_SIZE * 2,
-            page: 1,
-        });
+        let text = render_pending(
+            &PendingPage {
+                operations,
+                total: PENDING_PAGE_SIZE * 2,
+                page: 1,
+            },
+            &test_time(),
+        );
         assert!(text.contains(&format!("#{}", i64::MAX)));
         assert!(text.contains("страница 1 из 2"));
         assert!(text.contains("/channelops 2 — следующая"));
         assert!(text.contains('…'));
-        let escaped = crate::telegram::html::Html::text(&text).into_string();
+        assert!(text.contains(r#"<tg-time unix="1700000000""#), "{text}");
+        // Final HTML itself must fit one Telegram message.
         assert!(
-            escaped.encode_utf16().count() <= 4096,
+            text.encode_utf16().count() <= 4096,
             "{}",
-            escaped.encode_utf16().count()
+            text.encode_utf16().count()
         );
 
-        let text = render_pending(&PendingPage {
-            operations: vec![operation(1, None)],
-            total: PENDING_PAGE_SIZE + 1,
-            page: 2,
-        });
+        let text = render_pending(
+            &PendingPage {
+                operations: vec![operation(1, None)],
+                total: PENDING_PAGE_SIZE + 1,
+                page: 2,
+            },
+            &test_time(),
+        );
         assert!(text.contains("страница 2 из 2"));
         assert!(text.contains("/channelops 1 — предыдущая"));
         assert!(!text.contains("/channelops 3"));
@@ -485,18 +534,24 @@ mod tests {
     #[test]
     fn pending_listing_handles_empty_and_out_of_range_pages() {
         assert_eq!(
-            render_pending(&PendingPage {
-                operations: Vec::new(),
-                total: 0,
-                page: 1,
-            }),
+            render_pending(
+                &PendingPage {
+                    operations: Vec::new(),
+                    total: 0,
+                    page: 1,
+                },
+                &test_time(),
+            ),
             "Незавершённых операций с каналами нет."
         );
-        let text = render_pending(&PendingPage {
-            operations: Vec::new(),
-            total: PENDING_PAGE_SIZE,
-            page: 3,
-        });
+        let text = render_pending(
+            &PendingPage {
+                operations: Vec::new(),
+                total: PENDING_PAGE_SIZE,
+                page: 3,
+            },
+            &test_time(),
+        );
         assert!(text.contains("На странице 3 незавершённых операций нет"));
         assert!(text.contains("доступны страницы 1..=1"));
     }
