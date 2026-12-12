@@ -737,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_user_stats_omits_unattached_avatar_media() {
+    fn rich_user_stats_renders_without_avatar_media() {
         let mut data = UserStatsReportData {
             membership_context: crate::db::membership::MembershipContext::CurrentMember,
             user: UserPresentation {
@@ -750,9 +750,6 @@ mod tests {
             },
             username: None,
             bio: None,
-            avatar_url: Some("https://example.com/avatar.png".to_string()),
-            profile_photo_file_id: None,
-            profile_photo_file_unique_id: None,
             observed_at: None,
             moderation: UserModerationSummary::default(),
             written_tag: None,
@@ -868,9 +865,6 @@ mod tests {
             },
             username: None,
             bio: Some("<bio&>".into()),
-            avatar_url: Some("https://example.com/avatar.png".to_string()),
-            profile_photo_file_id: None,
-            profile_photo_file_unique_id: None,
             observed_at: Some("2026-11-24 12:34".into()),
             moderation: UserModerationSummary {
                 active_restriction: Some("mute".to_string()),

@@ -6,7 +6,6 @@ use teloxide::prelude::*;
 use teloxide::utils::time::TimeContext;
 use tracing::Instrument;
 
-use crate::config::Config;
 use crate::features::stats::render_html;
 use crate::features::stats::render_rich;
 use crate::features::stats::service::{self, STATS_TOP_LIMIT};
@@ -161,7 +160,6 @@ pub async fn send_user_stats(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
     pool: &PgPool,
-    config: &Config,
     stats_scope_chat_id: i64,
     target: Option<&str>,
     reply_user_id: Option<i64>,
@@ -214,23 +212,7 @@ pub async fn send_user_stats(
                 "error"
             },
         );
-        let mut data = report_data_result.map_err(stats_error("failed to build user stats"))?;
-
-        let avatar_started = Instant::now();
-        let avatar_skipped = render != StatsRender::Rich || data.is_none();
-        if let (StatsRender::Rich, Some(data)) = (render, data.as_mut()) {
-            service::enrich_user_stats_avatar(bot, config, data).await;
-        }
-        log_user_stats_stage(
-            trace_id,
-            "avatar_enrichment",
-            avatar_started,
-            if avatar_skipped {
-                "skipped"
-            } else {
-                "best_effort"
-            },
-        );
+        let data = report_data_result.map_err(stats_error("failed to build user stats"))?;
 
         let render_started = Instant::now();
         let report = match render {

@@ -1620,7 +1620,6 @@ pub async fn handle_reply_user_stats_command(
         &bot,
         msg.chat.id,
         pool,
-        config,
         msg.chat.id.0,
         None,
         reply_user_id(&msg).or_else(|| sender_user_id(&msg)),
