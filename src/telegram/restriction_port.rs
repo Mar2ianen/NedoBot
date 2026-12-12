@@ -61,14 +61,19 @@ impl TelegramEffectPort for TeloxideRestrictionPort<'_> {
     }
 }
 
-pub(crate) async fn apply_mute(
+/// Restrict a member to an explicit permission set (captcha restore
+/// passes its historical snapshot; sanctions pass the empty set via
+/// `apply_mute`). Independent chat permissions are always used so the
+/// set is absolute, matching every historical call site.
+pub(crate) async fn restrict_member(
     bot: &Bot,
     chat_id: ChatId,
     user_id: i64,
+    permissions: ChatPermissions,
     expires_at: Option<chrono::DateTime<Utc>>,
 ) -> Result<(), teloxide::RequestError> {
     let request = bot
-        .restrict_chat_member(chat_id, UserId(user_id as u64), ChatPermissions::empty())
+        .restrict_chat_member(chat_id, UserId(user_id as u64), permissions)
         .use_independent_chat_permissions(true);
     match expires_at {
         Some(expires_at) => request
@@ -77,6 +82,29 @@ pub(crate) async fn apply_mute(
             .map(|_| ()),
         None => request.await.map(|_| ()),
     }
+}
+
+#[cfg(feature = "moderation")]
+pub(crate) async fn unban_member(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: i64,
+    only_if_banned: bool,
+) -> Result<(), teloxide::RequestError> {
+    use teloxide::payloads::UnbanChatMemberSetters;
+    bot.unban_chat_member(chat_id, UserId(user_id as u64))
+        .only_if_banned(only_if_banned)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn apply_mute(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: i64,
+    expires_at: Option<chrono::DateTime<Utc>>,
+) -> Result<(), teloxide::RequestError> {
+    restrict_member(bot, chat_id, user_id, ChatPermissions::empty(), expires_at).await
 }
 
 pub(crate) async fn apply_ban(
