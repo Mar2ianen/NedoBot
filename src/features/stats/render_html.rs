@@ -810,9 +810,7 @@ mod tests {
     }
     #[test]
     fn ranked_users_empty_uses_localized_no_data() {
-        let data = TopMessagesReportData {
-            users: Vec::new(),
-        };
+        let data = TopMessagesReportData { users: Vec::new() };
         let en = ranked_users(&data, "Title", &StatsStrings::english());
         assert!(en.contains("No data."), "{en}");
         assert!(!en.contains("Нет данных"), "{en}");
