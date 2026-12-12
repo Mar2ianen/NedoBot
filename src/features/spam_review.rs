@@ -244,6 +244,42 @@ async fn review_from_row(
     let notification_attempts: i32 = row.get("notification_attempts");
     let notification_consecutive_failures: i32 = row.get("notification_consecutive_failures");
     let stored_review_threshold: i32 = row.get("review_threshold");
+    let profile = load_review_profile(pool, chat_id, user_id).await?;
+    let destination_chat_id = config
+        .and_then(|config| config.community.moderation.review_chat.as_deref())
+        .and_then(|key| config.and_then(|config| config.chat_by_key(key)))
+        .map_or(chat_id, |chat| chat.config.id);
+    let reasons = human_signals(&signals);
+    let text = build_review_text(&profile, user_id, score, stored_review_threshold, &reasons);
+    Ok(SpamReview {
+        id,
+        chat_id,
+        destination_chat_id,
+        first_message_id: profile.first_message_id,
+        notification_message_id,
+        notification_attempts,
+        notification_consecutive_failures,
+        risk_score: score,
+        review_threshold: stored_review_threshold,
+        risk_signals: signals,
+        text,
+    })
+}
+
+/// D13: профиль цели ревью отдельным typed DTO, загрузка отделена от
+/// сборки текста карточки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewProfile {
+    name: String,
+    username: Option<String>,
+    first_message_id: Option<i32>,
+}
+
+async fn load_review_profile(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+) -> anyhow::Result<ReviewProfile> {
     let profile = sqlx::query(r#"
         select cu.first_message_id,
                coalesce(nullif(trim(concat_ws(' ', p.first_name, p.last_name)), ''), 'Без имени') as name,
@@ -257,41 +293,38 @@ async fn review_from_row(
     .bind(user_id)
     .fetch_one(pool)
     .await?;
-    let name: String = profile.get("name");
-    let username: Option<String> = profile.get("username");
-    let destination_chat_id = config
-        .and_then(|config| config.community.moderation.review_chat.as_deref())
-        .and_then(|key| config.and_then(|config| config.chat_by_key(key)))
-        .map_or(chat_id, |chat| chat.config.id);
-    let reasons = human_signals(&signals);
+    Ok(ReviewProfile {
+        name: profile.get("name"),
+        username: profile.get("username"),
+        first_message_id: profile.get("first_message_id"),
+    })
+}
+
+/// Чистая сборка текста карточки из DTO профиля (без SQL и сети).
+fn build_review_text(
+    profile: &ReviewProfile,
+    user_id: i64,
+    score: i32,
+    review_threshold: i32,
+    reasons: &str,
+) -> String {
     let profile_url = format!("tg://user?id={user_id}");
-    let profile_link = html::link(&name, &profile_url).into_string();
+    let profile_link = html::link(&profile.name, &profile_url).into_string();
     let id_link = html::link(format!("id={user_id}"), &profile_url).into_string();
-    let username = username
+    let username = profile
+        .username
+        .as_deref()
         .filter(|value| is_valid_telegram_username(value))
         .map(|value| html::link(format!("@{value}"), format!("https://t.me/{value}")).into_string())
-        .unwrap_or_else(|| "без username".into());
-    let text = review_card_text(
+        .unwrap_or_else(|| "без username".to_string());
+    review_card_text(
         &profile_link,
         &username,
         &id_link,
         score,
-        stored_review_threshold,
-        &reasons,
-    );
-    Ok(SpamReview {
-        id,
-        chat_id,
-        destination_chat_id,
-        first_message_id: profile.get("first_message_id"),
-        notification_message_id,
-        notification_attempts,
-        notification_consecutive_failures,
-        risk_score: score,
-        review_threshold: stored_review_threshold,
-        risk_signals: signals,
-        text,
-    })
+        review_threshold,
+        reasons,
+    )
 }
 
 /// Текст карточки ревью: риск — оценка по шкале 0..100 рядом с порогом
@@ -1440,5 +1473,34 @@ mod tests {
         );
         assert!(text.contains("Проверка нового участника"), "{text}");
         assert!(text.contains("причины"), "{text}");
+    }
+    #[test]
+    fn build_review_text_links_profile_and_valid_username() {
+        let profile = ReviewProfile {
+            name: "Иван <x>".to_string(),
+            username: Some("ivan_petrov".to_string()),
+            first_message_id: Some(3),
+        };
+        let text = build_review_text(&profile, 42, 78, 70, "причины");
+        assert!(
+            text.contains(r#"<a href="tg://user?id=42">Иван &lt;x&gt;</a>"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"<a href="https://t.me/ivan_petrov">@ivan_petrov</a>"#),
+            "{text}"
+        );
+        assert!(
+            text.contains("риск: <b>78/100</b> · порог ревью: 70"),
+            "{text}"
+        );
+
+        let no_name = ReviewProfile {
+            username: Some("bad/name".to_string()),
+            ..profile
+        };
+        let text = build_review_text(&no_name, 42, 1, 70, "причины");
+        assert!(text.contains("без username"), "{text}");
+        assert!(!text.contains("t.me/bad"), "{text}");
     }
 }
