@@ -55,6 +55,82 @@ downstream:
 - Секреты и DSN не попадают в логи/ошибки; SQL значения — только
   bind-параметры.
 
+### 2.1. Moderation-переходы на Turso (дизайн, не реализация)
+
+Контракт `teloxide-moderation` (крейт в этом репозитории, перенос в
+teloxide-fork — отдельный согласованный PR) не зависит от PG: порты
+`ModerationStore`/`RevokeStore`/`TelegramEffectPort` определены над
+typed-исходами, при этом DTO портов местами несут строки статусов с
+замороженным persisted enum-encoding как wire-контрактом. Требования
+к Turso-адаптеру этого контракта, выведенные из текущих PG-переходов
+(`features/manual_moderation/repo.rs`, `sender_chat.rs`); пункты про
+fencing помечены как новые требования там, где в PG их ещё нет:
+
+- **Atomic transitions.** Каждый переход prepare/start/finish —
+  одна транзакция. Текущие PG-guard'ы только статусные
+  (`pending → processing`, finish из `processing` с проверкой
+  `rows_affected`); fencing-токена в PG нет — порта принимает только
+  `action_id`/`operation_id`, lease проверяется лишь recovery при
+  истечении. Для Turso требуется ввести token-fence: `start`
+  только при живом lease-токене, `finish` только владельцем токена,
+  иначе lost-ownership ошибка; это новое требование, а не перенос
+  существующего guard'а. Частичные батчи при ошибке store не должны
+  оставлять `pending` без operation-строки.
+- **Unique idempotency.** Сохранить ключи: батч —
+  `(chat_id, source_message_id)`; операция —
+  `(batch_id, action_id, operation_kind)`; sender-команда —
+  тот же ключ батча (единый журнал с `target_kind='sender_chat'`).
+  Повторная доставка update обязана возвращать прежний исход без
+  повторного Telegram-эффекта.
+- **Append-only audit.** `manual_moderation_events` не обновляется
+  и не удаляется на существующих записях; переходы пишут события,
+  backfill-историю не переписывают задним числом.
+- **Target serialization.** PG использует `pg_advisory_xact_lock`
+  по `(chat, target)` (`lock_target`), отдельный sender-chat
+  per-target ключ `manual-sender-chat:{chat}:{sender}` и общий
+  command-lock `manual-command:{chat}:{message}`. Эквивалент на Turso — явный
+  claim с уникальностью по `(chat_id, target_kind, target_user_id)`
+  для inflight-состояний (unique-индексы `one_inflight_*` уже
+  выражают этот инвариант декларативно) + сортировка захватов по
+  target id для отсутствия дедлоков в батчах. Advisory-lock'и как
+  механизм не переносятся.
+- **Leases/fencing и внешняя неизменность.** Telegram не проверяет
+  fencing token: эффект может лечь после истечения lease, если
+  старый владелец жив. Поэтому: истечение lease переводит операцию
+  в `unknown` (не в retry), повторный эффект запрещён, исход
+  выясняется сверкой с Telegram/manual-reconcile. Finish старого
+  владельца после перезахвата обязан падать lost-ownership и не
+  перезаписывать terminal-состояние.
+- **Clock.** Сейчас `repo.rs` использует `Utc::now()` приложения в
+  трёх местах (claim-batch lease-check, дефолтный срок warn,
+  expiry при claim-undo) и `now()` БД в остальных. Для Turso
+  нужен один источник истины на переход: рекомендуемый контракт —
+  время передаётся адаптеру явным параметром от composition root
+  (clock-порт крейта), сравнения expiry и grace-периоды считаются
+  в одном месте, расхождение часов процесса и БД перестаёт быть
+  неявным допущением. До реализации Turso-адаптера это только
+  требование к его тестам (fake clock на границе grace/lease).
+- **Captcha — осознанное исключение.** `risk_captcha` держит
+  tx-held target-lock через сам Telegram-вызов и ре-чек источника
+  после эффекта (scoped: `ensure_verification_state` и
+  `finish_captcha_solution`; `restore_after_failed_delivery` после
+  restore источник осознанно не перепроверяет); у Turso нет эквивалентного транзакционного
+  lock-scope. Замена на lease-модель без доказанной эквивалентной
+  сериализации запрещена (см. decision record в
+  `TELOXIDE_MODERATION_CANDIDATES.md`, фаза 2b). Challenge state
+  machine остаётся в боте; на Turso она переезжает только вместе
+  с эквивалентной гарантией сериализации.
+- **Recovery (требование к Turso).** Порядок после краша:
+  просроченные `processing` с истёкшими lease → `unknown`
+  (операторская сверка), `pending` без lease → перезахват тем же
+  батчем, terminal-состояния не трогать. Автоматического повтора
+  эффектов нет ни на каких путях. Для справки о текущем PG:
+  глобального sweeper'а нет — `recover_expired_batch_actions`
+  работает только per-batch при resume по повторной доставке, а
+  его второй CTE может перезаписать `applied`/`revoked` акции в
+  `unknown` при expired processing-операции; Turso-адаптер обязан
+  быть не слабее этого.
+
 ## 3. teloxide-auth (аутентификация)
 
 Модуль прав (`crate::features::permissions`) потребляет уже
