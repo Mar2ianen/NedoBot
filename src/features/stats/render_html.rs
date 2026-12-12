@@ -107,6 +107,7 @@ fn engagement_value(engagement_rate: Option<f64>, strings: &StatsStrings) -> Str
 
 pub fn chat_stats(
     data: &ChatStatsReportData,
+    discussion_chat_id: i64,
     time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
@@ -259,8 +260,12 @@ pub fn chat_stats(
                 .iter()
                 .map(|row| {
                     format!(
-                        "#{id}: {m30} {u30}, {d} {ru}, {r} {rd}{preview}",
-                        id = row.source_message_id,
+                        "{id}: {m30} {u30}, {d} {ru}, {r} {rd}{preview}",
+                        id = Html::link(
+                            format!("#{}", row.source_message_id),
+                            message_url(discussion_chat_id, row.source_message_id)
+                        )
+                        .into_string(),
                         m30 = row
                             .messages_30m
                             .map(bold_num)

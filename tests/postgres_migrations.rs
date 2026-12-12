@@ -8771,7 +8771,7 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
 
     let time = TimeContext::from_name("Europe/Moscow").expect("test time zone must be valid");
     let strings = tg_ai_bot_teloxide::features::stats::strings::StatsStrings::russian();
-    let html = render_html::chat_stats(&data, &time, &strings);
+    let html = render_html::chat_stats(&data, CHAT_ID, &time, &strings);
     let rich = render_rich::chat_stats(&data, CHAT_ID, &time, &strings);
     let messages = format!("{}", summary.messages);
     let active_users = format!("{}", summary.active_users);

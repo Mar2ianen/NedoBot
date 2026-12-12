@@ -40,7 +40,9 @@ pub async fn send_chat_stats(
         .map_err(stats_error("failed to build chat stats"))?;
     data.member_count = chat_member_count(bot, stats_scope_chat_id).await;
     let report = match render {
-        StatsRender::Html => render_html::chat_stats(&data, render_time, strings),
+        StatsRender::Html => {
+            render_html::chat_stats(&data, stats_scope_chat_id, render_time, strings)
+        }
         StatsRender::Rich => {
             render_rich::chat_stats(&data, stats_scope_chat_id, render_time, strings)
         }

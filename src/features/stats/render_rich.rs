@@ -1035,7 +1035,7 @@ mod tests {
         );
         golden_check(
             "stats_day.html.golden.txt",
-            &crate::features::stats::render_html::chat_stats(&data, &time, &strings),
+            &crate::features::stats::render_html::chat_stats(&data, -1001, &time, &strings),
             include_str!("fixtures/stats_day.html.golden.txt"),
         );
     }
@@ -1084,6 +1084,29 @@ mod tests {
             "topword.html.golden.txt",
             &crate::features::stats::render_html::top_word(&data, &strings),
             include_str!("fixtures/topword.html.golden.txt"),
+        );
+    }
+    #[test]
+    fn html_bot_comment_id_links_to_message_like_rich() {
+        let mut data = golden_chat_stats();
+        data.bot_comments = vec![crate::features::stats::types::BotCommentStats {
+            source_message_id: 55,
+            response: "ответ".to_string(),
+            messages_30m: Some(2),
+            direct_replies: Some(1),
+            reactions: 3,
+        }];
+        let strings = StatsStrings::russian();
+        let time = test_time();
+        let html = crate::features::stats::render_html::chat_stats(&data, -1001, &time, &strings);
+        assert!(
+            html.contains(r#"<a href="https://t.me/c/1/55">#55</a>"#),
+            "{html}"
+        );
+        let rich = chat_stats(&data, -1001, &time, &strings);
+        assert!(
+            rich.contains(r#"<a href="https://t.me/c/1/55">#55</a>"#),
+            "{rich}"
         );
     }
 }
