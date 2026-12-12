@@ -169,8 +169,6 @@ pub struct UserProfile {
     pub last_name: Option<String>,
     pub is_bot: bool,
     pub bio: Option<String>,
-    pub profile_photo_file_id: Option<String>,
-    pub profile_photo_file_unique_id: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -844,8 +842,7 @@ pub async fn top_reacted_user_ids(
 pub async fn user_profile(pool: &PgPool, user_id: i64) -> anyhow::Result<Option<UserProfile>> {
     sqlx::query_as(
         r#"
-        select username, first_name, last_name, is_bot, bio, profile_photo_file_id,
-            profile_photo_file_unique_id
+        select username, first_name, last_name, is_bot, bio
         from telegram_user_profiles where telegram_user_id = $1
         "#,
     )
