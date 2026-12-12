@@ -240,11 +240,14 @@ Decision/captcha стейтмашины, тексты/рендер, spam-мет�
   в той же operation-модели; ручной reconcile — явный исход. Acceptance:
   `/channelops` поверх общего store; двойной резерв в два журнала
   невозможен by construction (один журнал + общий command-lock).
-- **Фаза 4 — вынос крейта.** Типы+трейты+executor-переходы →
-  `teloxide-moderation` без фич-гейтов, без sqlx/teloxide зависимостей.
-  Acceptance: `cargo tree -p teloxide-moderation` чист от teloxide/sqlx;
+- **Фаза 4 — вынос крейта.** ✅ executor-ядро вынесено в
+  `crates/teloxide-moderation` (типы переходов, порты store/Telegram,
+  `execute_restriction_batch` + fake-тесты переходов), без фич-гейтов и
+  без sqlx/teloxide зависимостей; бот держит только PG-адаптер и
+  маппинг типов. Acceptance: `cargo tree -p teloxide-moderation` чист
+  от teloxide/sqlx (dev-зависимость tokio — только для тестов);
   downstream-тесты на fake store/telegram покрывают все переходы;
-  строки статусов в БД не изменились.
+  строки статусов в БД не изменены (crate классифицирует те же строки).
 
 ## Не-цели
 
