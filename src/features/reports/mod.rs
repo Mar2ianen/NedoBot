@@ -323,12 +323,16 @@ async fn claim_next_delivery(pool: &PgPool) -> anyhow::Result<Option<ReportDeliv
     }))
 }
 
-pub async fn process_next_delivery(bot: &Bot, pool: &PgPool) -> anyhow::Result<bool> {
+pub async fn process_next_delivery(
+    bot: &Bot,
+    pool: &PgPool,
+    render_time: &teloxide::utils::time::TimeContext,
+) -> anyhow::Result<bool> {
     let Some(delivery) = claim_next_delivery(pool).await? else {
         return Ok(false);
     };
     let report = repo::load_report(pool, delivery.report_id).await?;
-    let message = send_report_notification(bot, delivery.admin_user_id, &report).await;
+    let message = send_report_notification(bot, delivery.admin_user_id, &report, render_time).await;
     match message {
         Ok(message) => {
             mark_delivery_sent(pool, &delivery, message.id.0).await?;
@@ -362,11 +366,12 @@ async fn send_report_notification(
     bot: &Bot,
     admin_user_id: i64,
     report: &ReportCard,
+    render_time: &teloxide::utils::time::TimeContext,
 ) -> Result<Message, teloxide::RequestError> {
     let chat_id = ChatId(admin_user_id);
     let keyboard = render_report_keyboard(report);
     match bot
-        .send_rich_message(render_report(report))
+        .send_rich_message(render_report(report, render_time))
         .chat_id(chat_id)
         .reply_markup(keyboard.clone())
         .await
@@ -382,7 +387,7 @@ async fn send_report_notification(
                 report_id = report.id,
                 "Telegram rejected rich report; retrying with compact HTML fallback"
             );
-            let html = render_report_html_fallback(report);
+            let html = render_report_html_fallback(report, render_time);
             match bot
                 .send_message(html.clone()).chat_id(chat_id)
                 .parse_mode(ParseMode::Html)
@@ -735,13 +740,14 @@ pub fn spawn_delivery_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::prelude::Bot,
     pool: sqlx::PgPool,
+    render_time: std::sync::Arc<teloxide::utils::time::TimeContext>,
 ) {
     supervisor.spawn(WorkerId::ReportDelivery, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::ReportDelivery, EXTERNAL_ANALYSIS_POLL),
             shutdown,
             || async {
-                match process_next_delivery(&bot, &pool).await {
+                match process_next_delivery(&bot, &pool, &render_time).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("delivery_operation_failed"),

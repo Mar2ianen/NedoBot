@@ -329,7 +329,7 @@ async fn handle_report_callback(
                             .edit_message_rich_text(
                                 message.chat.id,
                                 message.id,
-                                reports::render_report(&card),
+                                reports::render_report(&card, &state.render_time),
                             )
                             .await
                         {

@@ -165,6 +165,7 @@ pub async fn send_user_stats(
     reply_user_id: Option<i64>,
     render: StatsRender,
     strings: &StatsStrings,
+    render_time: &teloxide::utils::time::TimeContext,
     audience: Option<MessageAudience>,
 ) -> ResponseResult<()> {
     let Some(audience) = audience else {
@@ -231,12 +232,20 @@ pub async fn send_user_stats(
 
         let render_started = Instant::now();
         let report = match render {
-            StatsRender::Html => {
-                render_html::user_stats(data.as_ref(), target, stats_scope_chat_id, strings)
-            }
-            StatsRender::Rich => {
-                render_rich::user_stats(data.as_ref(), target, stats_scope_chat_id, strings)
-            }
+            StatsRender::Html => render_html::user_stats(
+                data.as_ref(),
+                target,
+                stats_scope_chat_id,
+                render_time,
+                strings,
+            ),
+            StatsRender::Rich => render_rich::user_stats(
+                data.as_ref(),
+                target,
+                stats_scope_chat_id,
+                render_time,
+                strings,
+            ),
         };
         log_user_stats_stage(trace_id, "render", render_started, "ok");
 

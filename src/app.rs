@@ -164,7 +164,12 @@ async fn register_workers(
         .values()
         .any(|chat| chat.reports)
     {
-        features::reports::spawn_delivery_worker(workers, bot.inner().clone(), state.pool.clone());
+        features::reports::spawn_delivery_worker(
+            workers,
+            bot.inner().clone(),
+            state.pool.clone(),
+            state.render_time.clone(),
+        );
     }
     #[cfg(feature = "auto-comment")]
     if state.config.community.first_comment.enabled {

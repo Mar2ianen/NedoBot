@@ -1626,6 +1626,7 @@ pub async fn handle_reply_user_stats_command(
         reply_user_id(&msg).or_else(|| sender_user_id(&msg)),
         render,
         &strings,
+        &state.render_time,
         command_audience(&msg, &state),
     )
     .await?;

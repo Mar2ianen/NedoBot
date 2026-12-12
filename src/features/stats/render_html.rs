@@ -446,6 +446,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -469,7 +470,7 @@ pub fn user_stats(
             },
             Kv {
                 label: strings.moderation_row,
-                value: moderation_summary(&data.moderation, strings),
+                value: moderation_summary(&data.moderation, time, strings),
             },
             Kv {
                 label: strings.membership_row,
@@ -592,10 +593,11 @@ pub fn user_stats(
 
 fn moderation_summary(
     summary: &crate::features::stats::types::UserModerationSummary,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
+        escape_html(strings.unknown_measure)
     } else if let Some(action) = summary.active_restriction.as_deref() {
         let label = if action == "ban" {
             strings.ban_label
@@ -604,21 +606,25 @@ fn moderation_summary(
         };
         match summary.restriction_expires_at {
             Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
+                "{} {} {}",
+                escape_html(label),
+                escape_html(strings.until_utc),
+                DateTimeToken::instant_in_unix(
+                    time,
+                    expires_at.timestamp(),
+                    DateTimeFormat::DateTime,
+                )
+                .expect("restriction expiry must fit into a Telegram timestamp")
+                .to_html()
             ),
-            None => format!("{label} {}", strings.forever),
+            None => format!("{} {}", escape_html(label), escape_html(strings.forever)),
         }
     } else {
-        strings.no_active_restrictions.to_string()
+        escape_html(strings.no_active_restrictions)
     };
     format!(
         "{}: {}; {}: {}/3",
-        strings.moderation_line,
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
+        strings.moderation_line, restriction, strings.warnings, summary.active_warnings
     )
 }
 
