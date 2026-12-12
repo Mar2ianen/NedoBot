@@ -300,17 +300,42 @@ pub struct UserPresentation {
     pub is_present: Option<bool>,
 }
 
+/// Канонический URL профиля пользователя: валидный Telegram username —
+/// https://t.me/<name>, иначе глубокая ссылка tg://user?id= (D5).
+pub fn profile_url_for(user_id: i64, username: Option<&str>) -> String {
+    let normalized = username
+        .map(str::trim)
+        .map(|value| value.trim_start_matches('@'))
+        .filter(|value| !value.is_empty());
+    let valid = normalized.filter(|name| {
+        (5..=32).contains(&name.len())
+            && name
+                .bytes()
+                .all(|character| character.is_ascii_alphanumeric() || character == b'_')
+    });
+    valid.map_or_else(
+        || format!("tg://user?id={user_id}"),
+        |name| format!("https://t.me/{name}"),
+    )
+}
+
 impl UserPresentation {
     // Keep Telegram HTML user formatting in one place so stats reports do not
     // expose raw IDs or drift into several slightly different formats.
     pub fn linked_name(&self) -> String {
+        self.linked_name_with_username(None)
+    }
+
+    /// D5: один канонический выбор ссылки на профиль для Rich и HTML —
+    /// валидный username даёт t.me, иначе tg://user?id=.
+    pub fn linked_name_with_username(&self, username: Option<&str>) -> String {
         let visible = if self.display_name.trim().is_empty() {
             "пользователь"
         } else {
             self.display_name.trim()
         };
 
-        Html::link(visible, format!("tg://user?id={}", self.user_id)).into_string()
+        Html::link(visible, profile_url_for(self.user_id, username)).into_string()
     }
 
     pub fn badges(&self) -> String {
@@ -337,16 +362,20 @@ impl UserPresentation {
         }
     }
 
-    pub fn linked_with_badges(&self) -> String {
-        format!("{} ({})", self.linked_name(), self.badges())
+    pub fn linked_with_badges(&self, username: Option<&str>) -> String {
+        format!(
+            "{} ({})",
+            self.linked_name_with_username(username),
+            self.badges()
+        )
     }
 
-    pub fn linked_with_known_badges(&self) -> String {
+    pub fn linked_with_known_badges(&self, username: Option<&str>) -> String {
         let badges = self.badges();
         if badges == "статус неизвестен" {
-            self.linked_name()
+            self.linked_name_with_username(username)
         } else {
-            format!("{} ({badges})", self.linked_name())
+            format!("{} ({badges})", self.linked_name_with_username(username))
         }
     }
 }
