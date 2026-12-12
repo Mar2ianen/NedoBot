@@ -33,7 +33,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 
 | Поверхность | Entry render | Форматы | Фикстуры | Расхождения с CARD_STYLE (backlog) |
 |---|---|---|---|---|
-| `/stats_day|week|month`, `/status` | `render_rich::chat_stats`, `render_html::chat_stats` | Rich HTML-строка, HTML | contains | **D1**: метрики считаются в обоих renderer (per_active, reply_share, sentiment дублируются) — против §7 «метки до renderer». **D2**: Rich добавляет footer (запрещён §2). **D3**: HTML bot-comments без ссылки при Rich-ссылке. |
+| `/stats_day|week|month`, `/status` | `render_rich::chat_stats`, `render_html::chat_stats` | Rich HTML-строка, HTML | contains | **D1** *(fixed)*: метрики вынесены в `ChatStatsReportData::derived_metrics()` (модель), renderer только форматируют. **D2**: Rich добавляет footer (запрещён §2). **D3**: HTML bot-comments без ссылки при Rich-ссылке. |
 | `/userstats`, `/userstatus`, `/me` | `render_rich::user_stats`, `render_html::user_stats` | Rich, HTML | contains | **D4**: HTML-дубль заголовка («Статистика пользователя» + имя) против §2. **D5**: Person-представления расходятся (Rich t.me-username, HTML всегда tg://user?id). **D6**: ручные форматы дат (`"%d.%m.%Y %H:%M UTC"`) вместо fork time API (§5). **D7**: `avatar_url` обогащается, но не используется (мёртвая ветка). |
 | `/topmsg`, `/bottommsg` | `ranked_users` (Rich), HTML-список | Rich, HTML | contains | **D8**: захардкоженное русское «Нет данных.» в HTML мимо `StatsStrings` (ломает EN). Rich footer как D2. |
 | `/topword` | `top_word` в обоих | Rich-таблица без шапки, HTML-список | contains | Соответствует образцу; плотность HTML/Rich различается бейджами статуса (не блокер). |
@@ -75,7 +75,7 @@ DTO — один typed-источник на Rich+HTML: `ChatStatsReportData`,
 
 ## Backlog (в порядке ценности для корректности контракта)
 
-1. **D1**: вынести метрики stats из renderer в service (per_active/reply_share/sentiment считаются один раз в DTO).
+1. ~~**D1**: вынести метрики stats из renderer в DTO~~ — сделано (`derived_metrics()` в модели).
 2. **D10/D17/D18**: неизвестно ≠ 0 в репорте; убрать raw status/debug из `/memory` и `/qr`.
 3. **D15/D16**: кликабельное имя цели и человеческие подписи в ручной модерации (один helper вместо трёх).
 4. **D6/D11**: даты через fork time API вместо ручных форматов.
