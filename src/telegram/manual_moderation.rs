@@ -892,50 +892,77 @@ async fn apply_batch_restriction(
     .await?;
     let outcomes: Vec<OutcomeLine> = executed
         .into_iter()
-        .map(|outcome| {
-            let (user_id, suffix) = match outcome {
-                manual_moderation::TargetOutcome::AlreadyLimited { user_id } => {
-                    (user_id, " — ограничен уже".to_string())
-                }
-                manual_moderation::TargetOutcome::AlreadyApplied {
+        .map(|outcome| match outcome {
+            manual_moderation::TargetOutcome::AlreadyLimited { user_id } => {
+                OutcomeLine::person_suffix(
                     user_id,
-                    expires_at,
-                } => (
+                    target_username(targets, user_id),
+                    " — ограничен уже".to_string(),
+                )
+            }
+            manual_moderation::TargetOutcome::AlreadyApplied {
+                user_id,
+                expires_at,
+            } => restriction_outcome_line(
+                user_id,
+                target_username(targets, user_id),
+                action,
+                expires_at,
+                " уже применено",
+            ),
+            manual_moderation::TargetOutcome::PreviouslyFailed { user_id } => {
+                OutcomeLine::person_suffix(
                     user_id,
-                    format!(" — {} уже применено", action_label(action, expires_at)),
-                ),
-                manual_moderation::TargetOutcome::PreviouslyFailed { user_id } => (
-                    user_id,
+                    target_username(targets, user_id),
                     " — предыдущее действие Telegram отклонил".to_string(),
-                ),
-                manual_moderation::TargetOutcome::Uncertain { user_id } => (
+                )
+            }
+            manual_moderation::TargetOutcome::Uncertain { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                target_username(targets, user_id),
+                " — исход действия не подтверждён; повтор запрещён".to_string(),
+            ),
+            manual_moderation::TargetOutcome::UnsupportedStatus { user_id, status } => {
+                OutcomeLine::person_suffix(
                     user_id,
-                    " — исход действия не подтверждён; повтор запрещён".to_string(),
-                ),
-                manual_moderation::TargetOutcome::UnsupportedStatus { user_id, status } => (
-                    user_id,
+                    target_username(targets, user_id),
                     format!(" — неподдерживаемое состояние действия {status}"),
-                ),
-                manual_moderation::TargetOutcome::AlreadyRunning { user_id } => (
+                )
+            }
+            manual_moderation::TargetOutcome::AlreadyRunning { user_id } => {
+                OutcomeLine::person_suffix(
                     user_id,
+                    target_username(targets, user_id),
                     " — действие уже запущено другим обработчиком".to_string(),
-                ),
-                manual_moderation::TargetOutcome::Applied {
+                )
+            }
+            manual_moderation::TargetOutcome::Applied {
+                user_id,
+                expires_at,
+            } => restriction_outcome_line(
+                user_id,
+                target_username(targets, user_id),
+                action,
+                expires_at,
+                "",
+            ),
+            manual_moderation::TargetOutcome::AppliedUnrecorded { user_id } => {
+                OutcomeLine::person_suffix(
                     user_id,
-                    expires_at,
-                } => (user_id, format!(" — {}", action_label(action, expires_at))),
-                manual_moderation::TargetOutcome::AppliedUnrecorded { user_id } => (
-                    user_id,
+                    target_username(targets, user_id),
                     " — применено в Telegram, запись требует сверки".to_string(),
-                ),
-                manual_moderation::TargetOutcome::Rejected { user_id } => {
-                    (user_id, " — Telegram отклонил действие".to_string())
-                }
-                manual_moderation::TargetOutcome::Unknown { user_id } => {
-                    (user_id, " — результат Telegram неизвестен".to_string())
-                }
-            };
-            OutcomeLine::person_suffix(user_id, target_username(targets, user_id), suffix)
+                )
+            }
+            manual_moderation::TargetOutcome::Rejected { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                target_username(targets, user_id),
+                " — Telegram отклонил действие".to_string(),
+            ),
+            manual_moderation::TargetOutcome::Unknown { user_id } => OutcomeLine::person_suffix(
+                user_id,
+                target_username(targets, user_id),
+                " — результат Telegram неизвестен".to_string(),
+            ),
         })
         .collect();
     Ok(BatchOutcome(outcomes))
@@ -1705,7 +1732,14 @@ fn telegram_outcome_unknown(error: &teloxide::RequestError) -> bool {
         == manual_moderation::EffectOutcome::Unknown
 }
 
-fn action_label(action: &str, expires_at: Option<chrono::DateTime<Utc>>) -> String {
+/// D6: срок меры — Time-сегмент (native tg-time в HTML, UTC-текст в plain).
+fn restriction_outcome_line(
+    user_id: i64,
+    username: Option<String>,
+    action: &str,
+    expires_at: Option<chrono::DateTime<Utc>>,
+    tail: &str,
+) -> OutcomeLine {
     let label = if action == "ban" {
         "бан"
     } else if action == "auto_mute" {
@@ -1713,10 +1747,19 @@ fn action_label(action: &str, expires_at: Option<chrono::DateTime<Utc>>) -> Stri
     } else {
         "мут"
     };
+    let mut segments = vec![Segment::Person { user_id, username }];
     match expires_at {
-        Some(expires_at) => format!("{label} до {} UTC", expires_at.format("%d.%m.%Y %H:%M")),
-        None => format!("{label} навсегда"),
+        Some(expires_at) => {
+            segments.push(Segment::Text(format!(" — {label} до ")));
+            segments.push(Segment::Time {
+                unix: expires_at.timestamp(),
+                plain: expires_at.format("%d.%m.%Y %H:%M UTC").to_string(),
+            });
+            segments.push(Segment::Text(tail.to_string()));
+        }
+        None => segments.push(Segment::Text(format!(" — {label} навсегда{tail}"))),
     }
+    OutcomeLine(segments)
 }
 
 fn format_action_line(action: &ActionRecord) -> OutcomeLine {
@@ -2787,6 +2830,26 @@ mod tests {
             validate_observed_restriction(ObservedRestriction::Banned, Some("mute"), 10).is_err()
         );
         assert!(validate_observed_restriction(ObservedRestriction::None, None, 10).is_ok());
+    }
+
+    #[test]
+    fn restriction_outcome_line_plain_matches_legacy_and_html_has_tg_time() {
+        let expires = chrono::DateTime::from_timestamp(1_765_401_600, 0).unwrap();
+        let applied = restriction_outcome_line(42, None, "mute", Some(expires), "");
+        assert_eq!(applied.plain(), "42 — мут до 10.12.2025 21:20 UTC");
+        let already = restriction_outcome_line(42, None, "ban", Some(expires), " уже применено");
+        assert_eq!(
+            already.plain(),
+            "42 — бан до 10.12.2025 21:20 UTC уже применено"
+        );
+        let forever = restriction_outcome_line(42, None, "auto_mute", None, "");
+        let forever_applied = restriction_outcome_line(42, None, "mute", None, " уже применено");
+        assert_eq!(forever_applied.plain(), "42 — мут навсегда уже применено");
+        assert_eq!(forever.plain(), "42 — автомут навсегда");
+        let html = applied.html(&test_time());
+        assert!(html.contains(r#"<tg-time unix="1765401600""#), "{html}");
+        assert!(html.contains("tg://user?id=42"), "{html}");
+        assert!(!html.contains("11.12.2025"), "{html}");
     }
 
     #[test]
