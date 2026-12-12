@@ -17,6 +17,8 @@ pub mod media;
 pub mod ping;
 pub mod preflight;
 pub mod render;
+#[cfg(any(feature = "manual-moderation", feature = "moderation"))]
+pub mod restriction_port;
 pub mod rich_content;
 pub mod router;
 pub mod service_messages;

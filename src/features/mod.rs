@@ -25,7 +25,7 @@ pub mod ingest;
 pub mod jobs;
 #[cfg(feature = "moderation")]
 pub mod labels;
-#[cfg(feature = "manual-moderation")]
+#[cfg(any(feature = "manual-moderation", feature = "moderation"))]
 pub mod manual_moderation;
 pub mod member_greetings;
 pub mod memory;
